@@ -1,4 +1,4 @@
-// Selftest v3: boots the real server on an ephemeral port and sends
+// Selftest v3.1: boots the real server on an ephemeral port and sends
 // observations in the EXACT official schema (market / account / rules /
 // reference / books with L2 [[price, size], ...] arrays) through HTTP.
 // A fresh server per case keeps the in-process memory isolated.
@@ -75,6 +75,21 @@ function pos(marketId, outcome, shares, buyGross) {
   };
 }
 
+// Drive one full cycle in a market (position open -> null) so memory
+// records a completed cycle event. Inert prices (S = K) throughout.
+async function driveCycle(url, { ts, marketId, volumeAfter = 0, cyclesAfter = 0 }) {
+  await post(url, obs({
+    ts, marketId, tau: 120, S: 100000, K: 100000,
+    position: pos(marketId, 'YES', 5, 4.85),
+    yesBids: [[0.50, 100]], yesAsks: [[0.51, 100]],
+  }));
+  await post(url, obs({
+    ts: ts + 50, marketId, tau: 120, S: 100000, K: 100000,
+    volume: volumeAfter, cycles: cyclesAfter,
+    yesBids: [[0.50, 100]], yesAsks: [[0.51, 100]],
+  }));
+}
+
 // (1) Official sample observation verbatim -> HOLD (no edge: z ~ 1.4).
 {
   const sample = JSON.parse(await readFile(
@@ -119,7 +134,8 @@ await withServer(async (url) => {
     `got ${JSON.stringify(r.json)} (${r.reason})`);
 });
 
-// (5) Position open in the same market, bid 0.99 at tau=30 -> SELL (ladder).
+// (5) Position open in the same market, bid 0.99 at tau=30 -> SELL (ladder,
+// full depth, VWAP 0.99 >= 0.985).
 await withServer(async (url) => {
   const r = await post(url, obs({
     ts: T0, marketId: 'm5', tau: 30, cash: 5,
@@ -144,8 +160,8 @@ await withServer(async (url) => {
 
 // (7) Crossing arithmetic includes the open cycle's buy leg:
 // volume 992 + buy_gross 4.9 + sell 5*0.99 = 1001.85 >= 1000 -> SELL at 0.99;
-// at bid 0.96 (projected 1000.70) with plenty of time left -> HOLD (demand
-// the ladder price on the crossing cycle, do not dump it cheap).
+// at VWAP 0.96 (projected 1001.70) with plenty of time left -> HOLD (demand
+// the rich price on the crossing cycle, do not dump it cheap).
 await withServer(async (url) => {
   const r = await post(url, obs({
     ts: T0, marketId: 'm7a', tau: 30, cash: 5, volume: 992,
@@ -167,8 +183,8 @@ await withServer(async (url) => {
     `got ${JSON.stringify(r.json)} (${r.reason})`);
 });
 
-// (8) minOrderSize: cash $4.50 cannot afford 5 shares at ask 0.97
-// (5-share cost ~ $4.91) -> HOLD.
+// (8) Recovery affordability: cash $4.50 (< $4.91 trigger) cannot afford
+// 5 shares at ask 0.97 (5-share cost ~ $4.91) -> HOLD.
 await withServer(async (url) => {
   const r = await post(url, obs({ ts: T0, marketId: 'm8', tau: 30, cash: 4.50 }));
   check('8. cash 4.50, ask 0.97 -> HOLD (cannot afford 5 shares)',
@@ -200,16 +216,18 @@ await withServer(async (url) => {
     `got ${JSON.stringify(r.json)} (${r.reason})`);
 });
 
-// (12) Stop-loss pair. tau=30, S only $14 above K: stateless sigma_comb
-// ~ 16.77, z ~ 0.83, p_hold ~ 0.80 (< 0.85, hard stop armed, p - 0.08 ~ 0.72).
-// (12a) bid 0.75 within p - 0.08 -> SELL. (12b) bid 0.60 far below -> HOLD.
+// (12) F5 hard stop pair. tau=30, S only $14 above K: stateless
+// sigma_comb ~ 16.77, z ~ 0.83, p_hold ~ 0.80 (< 0.85); survival floor
+// = max(0.30, p - 0.25) ~ 0.55. (12a) VWAP 0.75 >= floor -> SELL.
+// (12b) VWAP 0.20 < 0.30 absolute floor -> HOLD (book is gone; v3's
+// p - 0.08 tolerance rule is replaced by the survival floor).
 await withServer(async (url) => {
   const r = await post(url, obs({
     ts: T0, marketId: 'm12a', tau: 30, S: 100014, cash: 5, volume: 100,
     position: pos('m12a', 'YES', 5, 4.85),
     yesBids: [[0.75, 100]], yesAsks: [[0.76, 100]],
   }));
-  check('12a. hard stop, bid 0.75 >= p-0.08 -> SELL',
+  check('12a. hard stop, vwap 0.75 >= survival floor -> SELL',
     r.status === 200 && r.json?.action === 'SELL' && /hard stop/.test(r.reason),
     `got ${JSON.stringify(r.json)} (${r.reason})`);
 });
@@ -217,9 +235,9 @@ await withServer(async (url) => {
   const r = await post(url, obs({
     ts: T0, marketId: 'm12b', tau: 30, S: 100014, cash: 5, volume: 100,
     position: pos('m12b', 'YES', 5, 4.85),
-    yesBids: [[0.60, 100]], yesAsks: [[0.61, 100]],
+    yesBids: [[0.20, 100]], yesAsks: [[0.21, 100]],
   }));
-  check('12b. hard stop armed, bid 0.60 < p-0.08 -> HOLD (no dump)',
+  check('12b. hard stop armed, vwap 0.20 < 0.30 floor -> HOLD',
     r.status === 200 && r.json?.action === 'HOLD',
     `got ${JSON.stringify(r.json)} (${r.reason})`);
 });
@@ -248,44 +266,191 @@ await withServer(async (url) => {
     `got ${JSON.stringify(r.json)} (${r.reason})`);
 });
 
-// (15) BANK-mode harvest: build 30 completed cycles in memory over an hour
-// (position open -> null per market) so pace rho is safely above the BANK
-// line; then a tau=24 setup at ask 0.962 fails the round-trip gate priced
-// against b_exp 0.98 (mu = 0) but passes the 180/tau harvest z gate and the
-// settlement-EV margin -> BUY flagged harvest.
+// (15) BANK mode (F2 evidence requirements met: >= 2h elapsed, >= 12
+// memory cycles, rho above the line): surplus is expressed ONLY as mu = 0
+// — harvest is removed. A strong setup at ask 0.95 passes the round-trip
+// gate at mu = 0 (b_exp 0.98 at tau=24 -> limit ~ 0.956) -> normal BUY.
 await withServer(async (url) => {
-  for (let i = 0; i < 30; i += 1) {
-    const mid = `h${i}`;
-    await post(url, obs({
-      ts: T0 + i * 110, marketId: mid, tau: 120, S: 100000, K: 100000,
-      position: pos(mid, 'YES', 5, 4.85),
-      yesBids: [[0.50, 100]], yesAsks: [[0.51, 100]],
-    }));
-    await post(url, obs({
-      ts: T0 + i * 110 + 50, marketId: mid, tau: 120, S: 100000, K: 100000,
-      yesBids: [[0.50, 100]], yesAsks: [[0.51, 100]],
-    }));
+  await post(url, obs({ ts: T0, marketId: 'bank0' })); // pristine anchor
+  for (let i = 0; i < 12; i += 1) {
+    await driveCycle(url, {
+      ts: T0 + i * 700, marketId: `b${i}`,
+      volumeAfter: (i + 1) * 9.8, cyclesAfter: i + 1,
+    });
   }
   const r = await post(url, obs({
-    ts: T0 + 3600, marketId: 'hfinal', tau: 24, S: 100150, K: 100000,
-    cash: 10, volume: 294, cycles: 30,
-    yesBids: [[0.96, 100]], yesAsks: [[0.962, 100]],
+    ts: T0 + 8000, marketId: 'bfinal', tau: 24, S: 100150, K: 100000,
+    cash: 10, volume: 500, cycles: 52,
+    yesBids: [[0.94, 100]], yesAsks: [[0.95, 100]],
   }));
-  check('15. BANK surplus harvest -> BUY (harvest)',
-    r.status === 200 && r.json?.action === 'BUY' && /harvest/.test(r.reason),
+  check('15. BANK surplus -> normal BUY at mu=0 (harvest removed)',
+    r.status === 200 && r.json?.action === 'BUY' && /entry/.test(r.reason)
+      && /BANK/.test(r.reason) && !/harvest/.test(r.reason),
     `got ${JSON.stringify(r.json)} (${r.reason})`);
 });
 
-// (16) Recovery rebuild: cash $4.70 (< $4.96) but 5 shares affordable at
-// ask 0.90 (cost ~ $4.58) with a strong signal and EV margin -> BUY.
+// (16) Recovery as a NORMAL cycle (F8): cash $4.70 (< $4.91) but 5 shares
+// affordable at ask 0.90 (cost ~ $4.58), strict z passes, round-trip gate
+// at mu=0 passes (limit ~ 0.965 vs b_exp 0.985) -> BUY, normal exit rules.
 await withServer(async (url) => {
   const r = await post(url, obs({
     ts: T0, marketId: 'm16', tau: 30, cash: 4.70,
     yesBids: [[0.90, 100]], yesAsks: [[0.90, 100]],
   }));
-  check('16. recovery rebuild at ask 0.90, cash 4.70 -> BUY (recovery)',
+  check('16. recovery at ask 0.90, cash 4.70 -> BUY (recovery, normal cycle)',
     r.status === 200 && r.json?.action === 'BUY' && /recovery/.test(r.reason),
     `got ${JSON.stringify(r.json)} (${r.reason})`);
+});
+
+// (N1) F1 sizing: ask 0.98, tau=50, strong z, bid 0.97 depth 100 -> BUY
+// via the expensive class with maxCashUsd exactly 4.96 (ceil of $4.9559;
+// floor rounding in v3 gave $4.95, which buys only 4.994 shares).
+await withServer(async (url) => {
+  const r = await post(url, obs({
+    ts: T0, marketId: 'n1', tau: 50, S: 101000, K: 100000,
+    yesBids: [[0.97, 100]], yesAsks: [[0.98, 100]],
+  }));
+  check('N1. ask 0.98 -> BUY, maxCashUsd = 4.96 (ceil sizing)',
+    r.status === 200 && r.json?.action === 'BUY' && r.json?.outcome === 'YES'
+      && typeof r.json?.maxCashUsd === 'number'
+      && r.json.maxCashUsd >= 4.9559 && r.json.maxCashUsd <= 5
+      && Math.abs(r.json.maxCashUsd - 4.96) < 1e-9,
+    `got ${JSON.stringify(r.json)} (${r.reason})`);
+});
+
+// (N2) F2 drought pace: 6 cycles complete early; the clock then jumps
+// +2h with NO new cycles while the account claims 30 lifetime cycles.
+// v3's fallback (last hour empty -> account lifetime average) read this
+// as rho ~ 4 -> BANK. The min(lifetime, 3h) memory rate must NOT bank:
+// probe decision (z 4.17 < strict 5) reports mode SPEND.
+await withServer(async (url) => {
+  await post(url, obs({ ts: T0, marketId: 'dstart' })); // pristine anchor
+  for (let i = 0; i < 6; i += 1) {
+    await driveCycle(url, { ts: T0 + 100 + i * 120, marketId: `d${i}` });
+  }
+  const r = await post(url, obs({
+    ts: T0 + 7860, marketId: 'dprobe', tau: 30, S: 100070, K: 100000,
+    cash: 10, volume: 294, cycles: 30,
+  }));
+  check('N2. drought after early cycles -> pace mode is not BANK',
+    r.status === 200 && r.json?.action === 'HOLD'
+      && /SPEND/.test(r.reason) && !/BANK/.test(r.reason),
+    `got ${JSON.stringify(r.json)} (${r.reason})`);
+});
+
+// (N3) F3 cold-start strict gate: fresh server, tau=30, z ~ 4.17 passes
+// the loose 90/tau = 3 but fails the strict 150/tau = 5. The loose gate
+// is evidence-locked (elapsed 0 < 1h) -> HOLD.
+await withServer(async (url) => {
+  const r = await post(url, obs({
+    ts: T0, marketId: 'n3', tau: 30, S: 100070, K: 100000,
+    yesBids: [[0.96, 100]], yesAsks: [[0.97, 100]],
+  }));
+  check('N3. cold start, z 4.17 -> HOLD (loose z gate locked)',
+    r.status === 200 && r.json?.action === 'HOLD' && /z_fav/.test(r.reason),
+    `got ${JSON.stringify(r.json)} (${r.reason})`);
+});
+
+// (N4) F4 exit depth: position 5 shares, best bid 0.99 size 1, next level
+// 0.90 size 100 -> depth-VWAP for 5 shares ~ 0.918 < 0.985 reservation at
+// tau=30 -> ladder must NOT sell. (buy_gross 4.70 puts the entry proxy at
+// 0.94, so the market-based soft stop — VWAP <= entry - 0.04 — stays out
+// of the way and the ladder is what is being tested.)
+await withServer(async (url) => {
+  const r = await post(url, obs({
+    ts: T0, marketId: 'n4', tau: 30, cash: 5,
+    position: pos('n4', 'YES', 5, 4.70),
+    yesBids: [[0.99, 1], [0.90, 100]], yesAsks: [[0.999, 100]],
+  }));
+  check('N4. thin top bid (VWAP 0.918) -> ladder HOLD',
+    r.status === 200 && r.json?.action === 'HOLD',
+    `got ${JSON.stringify(r.json)} (${r.reason})`);
+});
+
+// (N5) F5 hard stop through model/market disagreement: p_hold ~ 0.28
+// (< 0.85), best bid 0.40 — far below p - 0.08 (v3 held here and rode to
+// settlement) but >= the 0.30 survival floor -> SELL.
+await withServer(async (url) => {
+  const r = await post(url, obs({
+    ts: T0, marketId: 'n5', tau: 30, S: 99990, K: 100000, cash: 5,
+    position: pos('n5', 'YES', 5, 4.85),
+    yesBids: [[0.40, 100]], yesAsks: [[0.41, 100]],
+  }));
+  check('N5. hard stop at bid 0.40 despite model disagreement -> SELL',
+    r.status === 200 && r.json?.action === 'SELL' && /hard stop/.test(r.reason),
+    `got ${JSON.stringify(r.json)} (${r.reason})`);
+});
+
+// (N6) F6 clock anchoring: a first call with a mid-run account (cash 7.5,
+// volume 300, cycles 30) must NOT anchor the clock -> pace stays neutral
+// CRUISE (probe z 4.17 fails the strict gate, reason shows CRUISE, never
+// BANK). A later pristine call anchors; after 12 driven cycles and a
+// +9000 s jump the pace reaches BANK and a strong setup BUYs as a normal
+// BANK entry.
+await withServer(async (url) => {
+  const r1 = await post(url, obs({
+    ts: T0, marketId: 'n6a', tau: 30, S: 100070, K: 100000,
+    cash: 7.5, volume: 300, cycles: 30,
+  }));
+  const ok1 = r1.json?.action === 'HOLD' && /CRUISE/.test(r1.reason) && !/BANK/.test(r1.reason);
+  await post(url, obs({ ts: T0 + 100, marketId: 'n6b' })); // pristine anchor
+  for (let i = 0; i < 12; i += 1) {
+    await driveCycle(url, {
+      ts: T0 + 200 + i * 100, marketId: `n6c${i}`,
+      volumeAfter: (i + 1) * 9.8, cyclesAfter: i + 1,
+    });
+  }
+  const r2 = await post(url, obs({
+    ts: T0 + 9100, marketId: 'n6probe', tau: 24, S: 100150, K: 100000,
+    cash: 10, volume: 900, cycles: 102,
+    yesBids: [[0.94, 100]], yesAsks: [[0.95, 100]],
+  }));
+  check('N6. non-pristine first call -> no clock; pristine anchors -> BANK reachable',
+    ok1 && r2.status === 200 && r2.json?.action === 'BUY' && /BANK/.test(r2.reason),
+    `first: ${JSON.stringify(r1.json)} (${r1.reason}); probe: ${JSON.stringify(r2.json)} (${r2.reason})`);
+});
+
+// (N7) F9 expensive class: cash 10, V_rem 1000 (cyclesNeeded 103),
+// tau=50, ask 0.98, bid 0.97 depth 100, huge z -> count budget
+// floor((10 - 4.96 - 0.70 - 0.012*103) / 0.0468) = 66 > 0 -> BUY.
+// Counter-case: cash 6.00, cyclesNeeded 90 -> budget 0 -> HOLD.
+await withServer(async (url) => {
+  const r = await post(url, obs({
+    ts: T0, marketId: 'n7a', tau: 50, S: 101000, K: 100000, cash: 10, volume: 0,
+    yesBids: [[0.97, 100]], yesAsks: [[0.98, 100]],
+  }));
+  check('N7a. expensive class within count budget -> BUY',
+    r.status === 200 && r.json?.action === 'BUY' && /expensive/.test(r.reason),
+    `got ${JSON.stringify(r.json)} (${r.reason})`);
+});
+await withServer(async (url) => {
+  const r = await post(url, obs({
+    ts: T0, marketId: 'n7b', tau: 50, S: 101000, K: 100000, cash: 6.00, volume: 118,
+    yesBids: [[0.97, 100]], yesAsks: [[0.98, 100]],
+  }));
+  check('N7b. expensive class, count budget 0 -> HOLD',
+    r.status === 200 && r.json?.action === 'HOLD' && /expensive/.test(r.reason),
+    `got ${JSON.stringify(r.json)} (${r.reason})`);
+});
+
+// (N8) F7 deadline rules: clock anchored at T0. At remaining ~1500 s a
+// position whose sale at VWAP 0.92 completes the crossing -> SELL (the
+// old crossing rule demanded 0.99/0.95; the old deadline guard is gone).
+// At remaining ~500 s a fresh entry is blocked outright.
+await withServer(async (url) => {
+  await post(url, obs({ ts: T0, marketId: 'n8a' })); // pristine anchor
+  const r1 = await post(url, obs({
+    ts: T0 + 84900, marketId: 'n8b', tau: 30, cash: 5, volume: 992, cycles: 100,
+    position: pos('n8b', 'YES', 5, 4.9),
+    yesBids: [[0.92, 100]], yesAsks: [[0.93, 100]],
+  }));
+  const r2 = await post(url, obs({
+    ts: T0 + 85900, marketId: 'n8c', tau: 30, cash: 5, volume: 992, cycles: 100,
+  }));
+  check('N8. crossing completion at remaining 1500s -> SELL; entry blocked at 500s',
+    r1.status === 200 && r1.json?.action === 'SELL' && /crossing/.test(r1.reason)
+      && r2.status === 200 && r2.json?.action === 'HOLD' && /entries blocked/.test(r2.reason),
+    `sell: ${JSON.stringify(r1.json)} (${r1.reason}); entry: ${JSON.stringify(r2.json)} (${r2.reason})`);
 });
 
 console.log(failures === 0 ? '\nALL TESTS PASSED' : `\n${failures} TEST(S) FAILED`);

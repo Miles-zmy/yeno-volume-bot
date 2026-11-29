@@ -1,4 +1,4 @@
-# YeNo Volume Bot v3 — POST /decide
+# YeNo Volume Bot v3.1 — POST /decide
 
 Zero-dependency Node.js endpoint for the builderr.ai **YeNo Volume Bot
 Challenge** (qualification round). Paper trading only — no real funds.
@@ -10,6 +10,14 @@ defects D1–D15). v2 read an invented flat schema and would have answered
 HOLD to every real observation; v3 implements the real schema and the
 strategy decisions from the expert review (entry zones, μ shadow-price
 pace controller, memory-based realized average, share-based sizing).
+
+v3.1 is a single consolidated patch from an expert adversarial review of
+v3 (items F1–F10 below): ceil sizing (F1), a drought-proof pace rate
+(F2), an evidence-locked loose z gate (F3), depth-aware exits (F4), a
+survival-floor hard stop (F5), pristine-only clock anchoring (F6),
+deadline rules that only serve the crossing (F7), harvest removed and
+recovery rebuilt as normal cycles (F8), a count-budgeted expensive ask
+class (F9), and String()-coerced market ids (F10).
 
 ## The real schema (the only one that matters)
 
@@ -105,11 +113,15 @@ Cost of exactly 5 shares (the books' `minOrderSize`), fees included:
 
 Any BUY requesting fewer than 5 shares is rejected by the evaluator, so
 sizing is **share-based**: always exactly 5 shares, via
-`maxCashUsd = 5 · c(a_limit)` rounded down to cents, where `a_limit` is
-the largest ask passing all gates (so `a_limit ≥ ask` leaves headroom for
-the cent rounding and for the 250 ms execution latency crossing a later
-book). Below ≈ $4.91–4.96 of cash, 5 shares at 0.97–0.98 asks are simply
-unaffordable — see Recovery mode.
+`maxCashUsd = 5 · c(a_limit)` rounded **up** to cents (F1), capped at
+`min(cash, maximumBuyCashUsd, $5)`, where `a_limit` is the largest ask
+passing all gates. v3 rounded *down*, which bought fewer than 5 shares
+whenever `5 · c(a_limit)` had a fractional cent — at the 0.98 cap,
+$4.9559 → $4.95 buys 4.994 shares and the BUY is rejected, so the entire
+0.98 ask class was dead. Ceiling guarantees ≥ 5 shares at any execution
+ask ≤ `a_limit`; since `a_limit ≤ 0.98`, the ceiled amount is at most
+$4.96, never above the $5 cap. Below ≈ $4.91–4.96 of cash, 5 shares at
+0.97–0.98 asks are simply unaffordable — see Recovery mode.
 
 ## Probability model
 
@@ -150,13 +162,25 @@ keeps, keyed by `market.id`:
   `((60−τ)/60)·σ_vol·√((60−τ)/3)` — the exact std of `(S − A)` for a
   random walk. This restores the calibrated meaning of the z gates: at
   τ=20 the uncharged substitution would shrink a true z by ~0.40×.
-- **Run clock** — the first call's `timestamp` anchors elapsed time
-  (clamped to the run length). Cold memory → pace uses neutral CRUISE
-  values and harvest is disabled (surplus cannot be verified).
+- **Run clock (F6)** — elapsed time is anchored **only** by a
+  pristine-account call (`cashUsd ≥ 9.99`, zero volume, zero completed
+  cycles, flat). v3 anchored on the first structurally valid call, so a
+  pre-run smoke test (the official sample account is pristine) or a
+  mid-run restart silently corrupted every time-based rule. Rules: a
+  pristine call anchors when no anchor exists; while memory has recorded
+  0 cycles, a pristine call more than 300 s after the anchor re-anchors
+  (smoke-test-then-real-run in one process). Non-pristine calls before
+  any anchor leave the clock **unknown**: pace is neutral CRUISE, the
+  loose z gate stays locked, and no BANK or deadline rule can fire.
+  Residual risk: a restart mid-run still loses the anchor (and the tick
+  buffers) — the bot then degrades to unknown-clock neutral behavior
+  until a pristine call appears, which a mid-run account never produces;
+  see Caveats.
 - **Per-market cycle counts** — a cycle is counted when a call shows the
   market's position gone after being open; drives the ≤ 3 cycles/market
-  cap and, with the global completion timestamps, the pace rate. Our own
-  SELL decisions arm a 2 s re-entry cooldown per market.
+  cap and, with the global completion timestamps (retained for the whole
+  run), the pace rate. Our own SELL decisions arm a 2 s re-entry
+  cooldown per market.
 
 Memory is an optimization, never a correctness dependency: every rule
 below has a defined conservative behavior on empty memory.
@@ -166,23 +190,31 @@ below has a defined conservative behavior on empty memory.
 ```
 V_rem = targetVolume − eligibleVolumeUsd
 cyclesNeeded = ceil(V_rem / 9.8)
-rate  = cycles completed in the last hour / hour (memory),
-        else completedCycles / elapsed
+rate  = min(lifetime rate, last-3h rate)   — memory cycle events only
 ρ     = (rate · remaining) / cyclesNeeded
 ```
 
 | Mode | Condition | μ | Notes |
 |---|---|---|---|
-| BANK | ρ ≥ 1.35 (needed ≥ 20), 1.6 (< 20), 2.0 (≤ 5) | 0 | ~98–99% Poisson-with-overdispersion safety line. Never pay for volume. Surplus setups may be **harvested** (below). Exit reservation strict. |
+| BANK | ρ ≥ 1.35 (needed ≥ 20), 1.6 (< 20), 2.0 (≤ 5), **and** elapsed ≥ 2 h **and** ≥ 12 memory cycles | 0 | ~98–99% Poisson-with-overdispersion safety line, plus F2 evidence requirements. Never pay for volume. Exit reservation strict. |
 | CRUISE | 0.9 ≤ ρ < BANK line | 0.002 | Also the unknown-clock default. |
 | SPEND | ρ < 0.9 | min(0.006, (cash − 4.96 − 0.70) / V_rem), ≥ 0 | Budgeted on *free* cash: above one max buy ($4.96) plus a $0.70 stop reserve. Unknown clock → CRUISE values instead. |
+
+The rate estimator is F2: v3 fell back to the *account's* lifetime
+average whenever the last hour contained no completed cycle, so a
+drought after a fast start read as a surplus and flipped the bot into
+BANK (μ = 0, spending stops) exactly when it was falling behind. The
+rate is now `min(lifetime, last-3h)` over memory events only — an empty
+recent window yields a rate at or near 0, never a phantom surplus — and
+BANK additionally demands at least 2 h of observed run and 12 recorded
+cycles before any surplus is believed.
 
 μ is the expected cash we may spend per $1 of volume a cycle earns. It
 prices the entry round-trip gate *and* the exit ladder (the SPEND-mode
 low ladder rung) — one shadow price, both sides of the trade. When ρ says
 the crossing is safe, μ = 0 and only genuinely profitable round trips
-(and settlement harvests) are taken: cash at the crossing is the ranking,
-so volume spending stops the moment it is no longer needed.
+are taken: cash at the crossing is the ranking, so volume spending stops
+the moment it is no longer needed.
 
 ## Entry (flat, valid reference)
 
@@ -192,77 +224,136 @@ Zones: **pre-window τ ∈ (60, 100]** (the model is stateless-exact here:
 Favored side: YES if `proj_avg > K`, else NO, using that side's own book.
 All gates must pass:
 
-1. **z gate** — `|z| ≥ G`, `G = max(3, 150/τ)`; in SPEND mode
-   `G = max(3, 90/τ)` **only if A-coverage ≥ 0.8** (with a stateless A
-   the loose gate is unsafe and 150/τ is kept). **Tail protection:** if
-   ask < 0.95, G doubles — a very low ask usually means the market
-   believes volatility is higher than our constant σ.
+1. **z gate** — `|z| ≥ G`, `G = max(3, 150/τ)`. In SPEND mode
+   `G = max(3, 90/τ)` only when **all** of these hold (F3): A-coverage
+   ≥ 0.8, clock known with ≥ 1 h elapsed, ≥ 5 memory cycles, and
+   ρ < 0.9. v3 required coverage alone, but coverage is met almost
+   immediately (the tick buffer fills within the first market), so the
+   loose gate was effectively unlocked from the start; with a stateless
+   A it is unsafe and 150/τ is kept. **Tail protection:** if ask < 0.95,
+   G doubles — a very low ask usually means the market believes
+   volatility is higher than our constant σ.
 2. **Round-trip gate with τ-dependent expected exit bid** —
    `b_exp` = 0.99 (τ ≥ 40), 0.985 (25 ≤ τ < 40), 0.98 (τ < 25):
    `c(a) ≤ r(b_exp) + μ·(a + b_exp)`. At μ = 0 this is a pure
    profitable-round-trip gate (max ask ≈ 0.9675 against a 0.99 exit).
-   **Hard cap:** ask ≤ 0.98 in all modes.
+   **Hard cap:** ask ≤ 0.98 in all modes. Asks the live μ cannot fund
+   may still enter via the expensive class (below).
 3. **Depth** — ask depth within the limit price ≥ 5 shares, **and**
    immediate exit depth ≥ 5 shares of bids at most one tick (0.01) below
    the entry ask (floored at 0.90). This is the house bot's
    immediate-exit requirement expressed against the entry price; see the
    interpretation note in Caveats.
-4. **Sizing** — exactly 5 shares (above). If 5 shares at the current ask
-   exceed `min(cash, maximumBuyCashUsd)`, the trade is skipped (or routed
-   to Recovery when cash < $4.96).
+4. **Sizing** — exactly 5 shares, ceiled to cents (F1, above). If
+   5 shares at the current ask exceed `min(cash, maximumBuyCashUsd)`,
+   the trade is skipped (or routed to Recovery when cash < $4.91).
 5. **Per-market discipline** — ≤ 3 completed cycles in this market
    (memory), 2 s re-entry cooldown after our SELL.
+6. **Deadline block (F7)** — no new entries when the known clock shows
+   < 600 s left in the run.
 
 The old endgame "cap the final buy at 0.6·remaining" rule is **deleted**:
 with a 5-share minimum, a deliberately small final cycle is impossible,
 and crossing is handled on the exit side.
 
-### Harvest (BANK mode only)
+### Expensive ask class (F9)
 
-When pace says the crossing is safe (BANK, clock known, ≥ 10 min of
-observed operation), a surplus setup that fails the round-trip gate may
-still be bought as a **settlement hold** if it passes the stricter z gate
-`max(3, 180/τ)` (tail doubling applies), ask ≤ 0.98, 5 shares affordable,
-and settlement EV clears a margin: `p_fav − c(ask) > $0.02/share`.
-Harvest positions add cash and zero volume; they are held to settlement
-and exited only via the stop rules or the deadline guard. If memory lost
-the harvest flag (restart), the position is treated as normal.
+An ask above the μ = 0 round-trip limit is the *expensive class* (at
+τ ≥ 40, asks ≈ 0.97–0.98 against a 0.99 exit). A 0.98 → 0.99 cycle costs
+$0.0588 in spread/fees versus ≈ $0.012 for a cheap 0.97 → 0.99 cycle, so
+the class cannot be taken freely — but banning it starves volume: at run
+start μ ≈ 0.0043 keeps the gate shut at ≈ 0.9766, and the pure-μ gate
+only unlocks 0.98 after ≈ $341 of cheap volume, so v3 skipped the most
+common ask class all run. v3.1 rations it by a **cash count budget**
+instead. An ask the live μ cannot fund enters only if **all** hold:
+
+- the ask is within the outer bound: the round-trip gate at the
+  controller's μ cap (0.006) — the most μ can ever authorize — and
+  5 shares are affordable;
+- τ ≥ 40 (enough time for the 0.99 exit to materialize);
+- best bid ≥ 0.97 with ≥ 5 shares of bid depth at ≥ 0.97 (the exit is
+  already one tick away);
+- the **strict** z gate `max(3, 150/τ)` (tail doubling applies) — never
+  the loose gate;
+- the count budget has room:
+  `expensiveUsed < floor( max(0, cash − 4.96 − 0.70 − 0.012 · cyclesNeeded) / (0.0588 − 0.012) )`.
+
+The budget arithmetic: reserve one max buy ($4.96) and the $0.70 stop
+reserve; every *other* needed cycle is budgeted at the cheap realized
+cost ($0.012); each expensive cycle consumes the *difference* between
+its cost and a cheap cycle's ($0.0468) from what remains. At the start
+(cash $10, 103 cycles needed) the budget is 66 — most of the run may be
+expensive if the book offers nothing cheaper; at cash $6 with 90 cycles
+to go it is 0. The counter increments when an expensive BUY is issued.
+Cheap entries (ask ≤ the μ = 0 limit) are never count-capped, and asks
+the live μ funds are ordinary entries, not expensive ones.
+
+### Harvest — removed (F8)
+
+v3 could spend BANK-mode surplus setups on settlement holds ("harvest").
+The review found the EV margin thin against a full-stake tail loss, and
+the harvest flag was one more piece of memory state to lose on restart.
+v3.1 removes harvest entirely: BANK surplus is expressed only as μ = 0
+(never pay for volume) with strict gates, and every position is a normal
+cycle exited by the rules below.
 
 ## Exit (position open in this market), priority order
 
-1. **Deadline guard** — < 30 min left in the run (memory clock) and
-   bid ≥ 0.90 → SELL. Terminal-flat insurance.
-2. **Crossing close** — if `eligibleVolume + buy_gross + shares·bid ≥
-   target`: SELL at bid ≥ 0.99, or ≥ 0.95 when < 45 min remain (unknown
-   clock → demand 0.99). Below that, hold for a better bid — do not dump
-   the crossing cycle cheap while time remains (the ladder is skipped,
-   but stop-losses still apply).
-3. **Harvest hold** — harvest positions ride to settlement (stops and
-   the deadline guard excepted); never sold for volume.
-4. **Stop-loss, two tiers** — never dump into a collapsed book:
-   - *Hard:* held-side p < 0.85 → SELL if bid ≥ p − 0.08 and bid > 0.01.
-   - *Soft (coverage ≥ 0.8):* p < 0.95 → SELL if bid ≥ p − 0.03.
+All exit price tests use the **depth-weighted average bid (VWAP)** for
+selling the held shares across the visible bid levels (F4) — never the
+top bid alone, which a one-share dust quote can fake. Ordinary ladder
+sells additionally require total visible bid depth ≥ position shares: a
+partial exit that strands < 5 shares (unsellable under the minimum order
+size) is worse than waiting. Stop sells and crossing-completion sells
+may fire on partial depth — damage control and completion beat
+stranding.
+
+1. **Crossing close** — if `eligibleVolume + buy_gross + VWAP ·
+   sellable shares ≥ target`, SELL when the VWAP reaches the demanded
+   bid, which steps down as the deadline approaches (F7): **0.99**
+   normally, **0.95** inside 45 min, **0.90** inside 30 min, **0.50**
+   inside the final 2 min (unknown clock → demand 0.99). Below the
+   demanded bid, hold for a better one — do not dump the crossing cycle
+   cheap while time remains (the ladder is skipped, but stop-losses
+   still apply). v3's separate deadline guard (dump at ≥ 0.90 inside
+   30 min) is **deleted**: qualification is a moment, not an end state —
+   being flat at hour 24 is worthless if the crossing never happened,
+   and non-qualifiers' cash is worthless, so a forced sale only makes
+   sense when it *completes* the crossing.
+2. **Stop-loss, two tiers:**
+   - *Hard (F5):* held-side p < 0.85 → SELL if the exit price ≥
+     `max(0.30, p − 0.25)` (price basis: depth-VWAP when depth covers
+     the position, else the top bid). v3 required bid ≥ p − 0.08 — the
+     book had to *agree* with the model — so in a real reversal (market
+     right, model wrong) the stop never fired and the position rode to
+     $0. The survival floor takes any realizable ≥ 0.30 exit over a
+     likely total loss; if no bid reaches the floor, HOLD (the book is
+     gone and settlement is the only path).
+   - *Soft (coverage ≥ 0.8):* p < 0.95 → SELL if VWAP ≥ p − 0.03.
    - *Soft (coverage < 0.8):* the stateless model's late-window p
-     whipsaws, so use the market: bid ≤ entry − 0.04 (entry proxied by
-     `buy_gross_usd / shares`) → SELL if bid ≥ 0.90.
-   If the bid is below the tier's tolerance → HOLD and re-evaluate next
-   call.
-5. **Normal ladder** — reservation bid by τ: > 30 s → 0.99;
-   12–30 s → 0.985; ≤ 12 s → 0.98 (0.97 in SPEND mode). Evaluated every
-   call, so a 0.99 bid sells at any τ. Below reservation at τ ≤ 5 with a
-   near-certain model, the position rides to settlement: a settled
-   cycle's $0 volume is cheaper than a firesale.
+     whipsaws, so use the market: VWAP ≤ entry − 0.04 (entry proxied by
+     `buy_gross_usd / shares`) → SELL if VWAP ≥ 0.90.
+3. **Normal ladder** — reservation VWAP by τ: > 30 s → 0.99;
+   12–30 s → 0.985; ≤ 12 s → 0.98 (0.97 in SPEND mode), with full bid
+   depth required. Evaluated every call, so a 0.99 VWAP sells at any τ.
+   Below reservation at τ ≤ 5 with a near-certain model, the position
+   rides to settlement: a settled cycle's $0 volume is cheaper than a
+   firesale.
 
 Partial positions (shares < 5 after a partial fill): a SELL still closes
 whatever is held; nothing special is required.
 
-## Recovery mode (cash < $4.96)
+## Recovery mode (cash < $4.91)
 
-Below the cost of 5 shares at 0.98, normal entries mostly cannot execute.
-If cash ≥ $2.50, a **rebuild trade** is allowed only when 5 shares are
-affordable at the *current* ask, the strict z gate `max(3, 150/τ)`
-(tail-doubled) passes, and the settlement-EV margin exceeds $0.02/share;
-rebuilds are marked harvest (held to settlement for maximum cash). Below
+The trigger is the cost of 5 shares at 0.97 (F8) — v3 used $4.96 (the
+0.98 cost), pushing accounts with $4.91–4.96 into rebuild mode when a
+normal 0.97 cycle was still affordable. If cash ≥ $2.50, a recovery
+entry is a **normal cycle**: the strict z gate `max(3, 150/τ)`
+(tail-doubled), the round-trip gate at μ = 0, exactly 5 shares
+affordable at the *current* ask, the usual depth gates, F1 sizing — and
+it exits through the normal ladder and stops. (v3 marked rebuilds as
+harvest and held them to settlement: a sequence of all-or-nothing
+settlement bets on a bankroll that could least afford them.) Below
 ~$4.58 even 0.90 asks are unaffordable for 5 shares, and below $2.50 the
 bot holds — no trade can help and fees only bleed what is left.
 
@@ -284,13 +375,13 @@ projected safe — because the prize is cash at the crossing, not volume.
 
 ```bash
 node server.mjs            # listens on PORT (env) or 8080
-node selftest.mjs          # fresh server per case, 18 HTTP checks, real schema
+node selftest.mjs          # fresh server per case, 27 HTTP checks, real schema
 ```
 
 Example (real schema):
 
 ```bash
-curl -s -X POST localhost:8787/decide -H 'Content-Type: application/json' -d '{
+curl -s -X POST localhost:8080/decide -H 'Content-Type: application/json' -d '{
   "schemaVersion": 1, "timestamp": 1789880823.6,
   "market": {"id": "m1", "secondsToClose": 30},
   "account": {"cashUsd": 10, "eligibleVolumeUsd": 0, "completedCycles": 0, "position": null},
@@ -306,15 +397,35 @@ curl -s -X POST localhost:8787/decide -H 'Content-Type: application/json' -d '{
 ## Caveats (honest)
 
 - **Settlement payout is assumed fee-free.** The contract documents fees
-  on *fills*; harvest mode (and the settlement-EV margins in recovery)
-  depend on that reading. If settlement were charged like a fill, harvest
-  margins would shrink by ~1¢/share and the 0.02 margin would need
-  re-checking.
+  on *fills*. Since F8, no strategy element prices a settlement payout
+  (harvest and the settlement-EV margins are gone); the assumption now
+  matters only for positions that ride to settlement by default, where a
+  hypothetical settlement fee would change realized cash, not decisions.
 - **A-integration depends on the host keeping one process.** If Builderr
   restarts, scales, or per-request-sandboxes the endpoint, memory resets
   silently and the bot degrades to the stateless estimator with the full
   quadrature penalty, neutral pace, and no per-market counts — safe, but
   fewer entries, especially at τ ∈ [22, 30] where the A error is largest.
+- **Clock anchoring after a mid-run restart (F6 residual).** The
+  pristine-only anchor stops *false* clocks (smoke tests, health
+  probes), but a restart mid-run loses the true anchor too, and a
+  mid-run account is never pristine again — so the clock stays unknown
+  and every time-based rule (BANK evidence, deadline crossing tiers,
+  entry block) stays off for the rest of the run. That is the safe
+  direction (no rule fires on a guessed clock), at the cost of the
+  deadline refinements. The re-anchor rule can also slide the anchor
+  forward during a run's opening pristine phase (before the first
+  cycle, pristine calls keep arriving); the slide is bounded by the
+  time to the first recorded cycle and only ever *understates* elapsed
+  time.
+- **Expensive-class outer bound (F9 interpretation).** The review's
+  "mode's μ limit as the outer bound" is implemented as the gate at the
+  controller's μ cap (0.006) — the most μ can ever authorize — with the
+  count budget doing the rationing. Read as the *live* μ, the class
+  would be dead on arrival (at run start μ ≈ 0.0043 caps the gate at
+  ≈ 0.9766, the exact starvation the fix targets). A corollary: an ask
+  the live μ *does* fund is an ordinary entry even above the μ = 0
+  limit, and does not consume the count budget.
 - **Interpretation: exit-depth level.** The strategy spec phrases the
   entry depth gate as "bid depth ≥ 5 shares at ≥ 0.97" while its own
   canonical entry example (ask 0.97, bid 0.96) must pass; we implement it

@@ -1,4 +1,4 @@
-// YeNo Volume Bot v3 — POST /decide endpoint
+// YeNo Volume Bot v3.1 — POST /decide endpoint
 // Zero-dependency Node.js (node:http only).
 //
 // Competition: builderr.ai YeNo qualification round (paper trading).
@@ -9,30 +9,44 @@
 // including fees. Fees per fill: 1% of notional + protocol fee
 // 0.07 * shares * price * (1 - price).
 //
-// v3 is the comprehensive fix pass over v2 (see audit-v2.md):
-//  - REAL schema only: market.secondsToClose, reference.btcMidUsd /
-//    openingTargetUsd, account.cashUsd / eligibleVolumeUsd / position
-//    (snake_case), books as L2 [[price, size], ...] arrays. No aliases, no
-//    YES/NO complement derivation. (Fixes D1-D5, D15.)
-//  - Reference validity gate: missing / provisional / future-stamped target /
-//    observedAt older than 2.0 s -> HOLD. (Fixes D6.)
-//  - Share-based sizing: always exactly 5 shares (books' minOrderSize);
-//    maxCashUsd = fee-inclusive cost of 5 shares at the limit ask. (Fixes D7.)
-//  - Crossing arithmetic includes the open cycle's buy_gross_usd. (Fixes D8.)
-//  - In-process memory: per-market tick buffer -> realized window average A
-//    with a sampling-error charge in quadrature (stateless fallback with the
-//    full A:=S error when coverage is low); first-seen timestamp anchors the
-//    run clock; per-market cycle counts + re-entry cooldown. Memory is an
-//    optimization only — every path degrades conservatively without it.
-//    (Fixes D9, D10, D13.)
-//  - Depth-aware entries: ask depth within the limit price and immediate
-//    exit depth are both required. (Fixes D12.)
-//  - Wider entry zones: pre-window tau in (60, 100], in-window [22, 60].
-//    (Addresses D11 / Q3.)
-//  - Pace controller emits a single volume shadow price mu that prices BOTH
-//    the entry round-trip gate and the exit ladder (Q4): BANK (mu = 0, plus
-//    settlement-harvest of surplus setups), CRUISE (mu = 0.002), SPEND
-//    (mu budgeted on free cash above one max buy + a stop reserve).
+// v3 was the comprehensive fix pass over v2 (real schema, memory-based
+// realized average A, share-based sizing, mu pace controller — see
+// audit-v2.md). v3.1 is a single consolidated patch from an expert
+// adversarial review of v3:
+//  F1 Sizing rounds UP to cents (ceil): floor-rounded maxCashUsd bought
+//     < 5 shares at high asks and the evaluator rejected the BUY — the
+//     whole 0.98 ask class was dead.
+//  F2 Pace rate = min(lifetime rate, last-3h rate) from memory cycle
+//     events; the old "last hour empty -> lifetime average" fallback let
+//     a drought read as a surplus and flip the bot into BANK. BANK also
+//     now requires elapsed >= 2h AND >= 12 memory cycles.
+//  F3 The SPEND loose z gate (90/tau) is evidence-locked: A-coverage
+//     >= 0.8 AND elapsed >= 1h AND >= 5 memory cycles AND rho < 0.9.
+//     (Coverage alone is met almost immediately, so v3's lock was open.)
+//  F4 Exit price tests use the depth-weighted average bid (VWAP) for the
+//     held shares; ordinary ladder sells require full visible bid depth.
+//  F5 Hard stop reworked: at p_hold < 0.85 the bot sells at any exit
+//     price >= max(0.30, p - 0.25) — v3 only sold when the book agreed
+//     with the model (bid >= p - 0.08), so in a real reversal (market
+//     right, model wrong) the position rode to $0.
+//  F6 Run clock anchors ONLY on a pristine-account call (cash >= 9.99,
+//     zero volume / cycles, flat), with a re-anchor rule for the
+//     smoke-test-then-real-run case; before that the clock is UNKNOWN
+//     and pace is neutral (no BANK, no deadline rules).
+//  F7 Deadline guard rewritten: no more <30min dump-at-0.90. The
+//     crossing close's demanded bid now steps down near the deadline
+//     (0.99 -> 0.95 <45min -> 0.90 <30min -> 0.50 <2min, the last two
+//     only when the sale completes the crossing), and entries are
+//     blocked in the run's final 600 s.
+//  F8 Harvest entries REMOVED (BANK surplus just sets mu = 0). Recovery
+//     threshold is $4.91 (5-share cost at 0.97) and recovery entries are
+//     NORMAL cycles at mu = 0 — normal ladder/stop exits, not
+//     hold-to-settlement rebuild bets.
+//  F9 Expensive ask class (above the live-mu round-trip limit) is
+//     rationed by a cash count budget instead of being banned: the pure
+//     mu gate only unlocks 0.98 entries after ~$341 of cheap volume, so
+//     v3 skipped the most common ask class all run.
+//  F10 market_id comparisons are String()-coerced on both sides.
 //
 // Run:  node server.mjs        (PORT env, default 8080)
 
@@ -47,18 +61,18 @@ const DEFAULT_TARGET_VOLUME = 1000; // overridden by rules.targetVolumeUsd
 const DEFAULT_MAX_BUY_USD = 5;      // overridden by rules.maximumBuyCashUsd
 const DEFAULT_RUN_HOURS = 24;       // overridden by rules.evaluationWindowHours
 
-// Probability model (adjudicated — Part B):
+// Probability model (adjudicated):
 //   settlement: closing 60s TWAP >= open price K  ->  YES wins
 //   P(YES) = Phi(z),  z = (proj_avg - K) / sigma_comb
 const SIGMA_VOL_PER_USD = 0.00006; // sigma_vol = 0.006% of spot per sqrt(second)
 const K_MULT = 1.25;               // multiplicative correction on sigma_TWAP
 const SIGMA_FLOOR = 3.5;           // $ noise floor on sigma
 
-// Reference validity (Part A): reject stale / provisional reference data.
+// Reference validity: reject stale / provisional reference data.
 // Contract book-age limit is 2 s; the house bot used 1.5 s. We use 2.0 s.
 const REF_MAX_AGE_SEC = 2.0;
 
-// Entry zones (Part D): pre-window (60, 100], in-window [22, 60].
+// Entry zones: pre-window (60, 100], in-window [22, 60].
 const ENTRY_TAU_MIN = 22;
 const ENTRY_TAU_MAX = 100;
 const WINDOW_SEC = 60;             // settlement TWAP window length
@@ -69,7 +83,7 @@ const MIN_SHARES = 5;              // books' minOrderSize in the sample schema
 const MAX_CYCLES_PER_MARKET = 3;   // memory-based per-market cycle cap
 const REENTRY_COOLDOWN_SEC = 2;    // after our SELL in the same market
 
-// Pace / mu controller (Part E)
+// Pace / mu controller
 const MU_CRUISE = 0.002;
 const MU_SPEND_CAP = 0.006;
 const FREE_CASH_FLOOR = 4.96;      // one max buy (5 shares @ 0.98 incl. fees)
@@ -78,25 +92,41 @@ const CYCLE_VOLUME_REF = 9.8;      // ~ buy+sell gross of one 5-share cycle
 const BANK_RHO_LARGE = 1.35;       // cyclesNeeded >= 20
 const BANK_RHO_MID = 1.6;          // cyclesNeeded < 20
 const BANK_RHO_SMALL = 2.0;        // cyclesNeeded <= 5
-const HARVEST_MIN_ELAPSED_SEC = 600; // don't harvest on a freshly anchored clock
-const EV_MARGIN = 0.02;            // settlement-EV margin for harvest / rebuild
+const BANK_MIN_ELAPSED_SEC = 7200; // F2: BANK needs >= 2h of observed run
+const BANK_MIN_CYCLES = 12;        // F2: ... and >= 12 memory cycles
+const LOOSE_MIN_ELAPSED_SEC = 3600; // F3: loose z gate evidence lock
+const LOOSE_MIN_CYCLES = 5;
 
-// Exit (Parts E, F)
-const CROSSING_BID_RICH = 0.99;    // demand ladder price on the crossing cycle
-const CROSSING_BID_FORCED = 0.95;  // ... unless < 45 min remain
+// Expensive ask class (F9): per-cycle realized costs used by the count
+// budget. Cheap cycle (e.g. 0.97 -> 0.99) ~ $0.012; expensive cycle
+// (0.98 -> 0.99) = $0.0588.
+const EXPENSIVE_CYCLE_COST = 0.0588;
+const CHEAP_CYCLE_COST = 0.012;
+
+// Exit
+const CROSSING_BID_RICH = 0.99;    // demanded bid on the crossing cycle
+const CROSSING_BID_FORCED = 0.95;  // ... when < 45 min remain
 const CROSSING_FORCED_REMAINING_SEC = 45 * 60;
-const DEADLINE_REMAINING_SEC = 30 * 60; // terminal-flat insurance window
-const DEADLINE_BID_MIN = 0.90;
+const CROSSING_LATE_SEC = 30 * 60; // F7: < 30 min, crossing-completion bid
+const CROSSING_LATE_BID = 0.90;
+const CROSSING_FINAL_SEC = 120;    // F7: < 2 min, crossing-completion bid
+const CROSSING_FINAL_BID = 0.50;
+const ENTRY_DEADLINE_BLOCK_SEC = 600; // F7: no new entries in the last 600 s
 const LADDER_TAU_HIGH = 30;
 const LADDER_TAU_LOW = 12;
 
-// Recovery mode (Part G)
-const RECOVERY_TRIGGER_CASH = 4.96; // below cost of 5 shares @ 0.98
+// Stop-loss (F5 hard-stop survival floor)
+const HARD_STOP_ABS_FLOOR = 0.30;  // sell a collapsed position at >= 0.30
+const HARD_STOP_TOL = 0.25;        // ... or >= p_hold - 0.25, whichever is higher
+
+// Recovery mode (F8)
+const RECOVERY_TRIGGER_CASH = 4.91; // cost of 5 shares @ 0.97 incl. fees
 const RECOVERY_MIN_CASH = 2.50;
 
 // Memory bounds
 const TICK_RETENTION_SEC = 900;    // per-market tick buffer horizon
 const MARKET_RETENTION_SEC = 3600; // prune market state idle longer than this
+const EVENT_RETENTION_SEC = 26 * 3600; // cycle events: cover the whole run
 const MAX_MARKETS = 64;
 
 // ---------------------------------------------------------------------------
@@ -123,8 +153,11 @@ function clamp(x, lo, hi) {
   return Math.min(hi, Math.max(lo, x));
 }
 
-function floorCents(x) {
-  return Math.floor(x * 100) / 100;
+// F1: sizing rounds UP to cents. Floor rounding bought < 5 shares whenever
+// 5 * cost(limit) had a fractional cent (at 0.98: $4.9559 -> $4.95 buys
+// 4.994 shares -> evaluator rejection).
+function ceilCents(x) {
+  return Math.ceil(x * 100) / 100;
 }
 
 // Fee-included cost per share of BUYING at ask a:
@@ -166,6 +199,19 @@ function maxAffordableAsk(cashCap) {
 function maxGateAsk(bExp, mu) {
   const r = sellNetPerShare(bExp);
   return largestTrue((a) => buyCostPerShare(a) <= r + mu * (a + bExp));
+}
+
+// F1 sizing: maxCashUsd for exactly MIN_SHARES shares at the limit ask,
+// ceiled to cents (so the amount buys >= 5 shares at any execution ask
+// <= aLimit), capped at min(cash, rules max, $5). aLimit <= 0.98 implies
+// 5-share cost <= $4.9559, so the ceiled amount is <= $4.96 < $5.
+function sizeMaxCash(aLimit, obs) {
+  return Math.min(
+    ceilCents(MIN_SHARES * buyCostPerShare(aLimit)),
+    obs.cash,
+    obs.maxBuy,
+    DEFAULT_MAX_BUY_USD,
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -215,18 +261,46 @@ function bidDepthAtOrAbove(book, level) {
   return total;
 }
 
+// F4: depth-weighted average bid (VWAP) for selling `shares` across the
+// bid levels, plus total visible bid depth. vwap is averaged over the
+// shares that could actually be sold (min(shares, depth)); full is true
+// when visible depth covers the whole position.
+function exitEval(book, shares) {
+  let depth = 0;
+  let filled = 0;
+  let notional = 0;
+  let remaining = shares;
+  for (const [px, sz] of book.bids) {
+    depth += sz;
+    if (remaining > 0) {
+      const take = Math.min(sz, remaining);
+      notional += take * px;
+      filled += take;
+      remaining -= take;
+    }
+  }
+  return {
+    topBid: bestBid(book),
+    depth,
+    filledShares: filled,
+    vwap: filled > 0 ? notional / filled : null,
+    full: depth >= shares,
+  };
+}
+
 // ---------------------------------------------------------------------------
-// In-process memory (Part C) — an optimization, never a correctness
-// dependency. Everything below must work (conservatively) on empty memory:
-// a cold process has no tick buffer (stateless A fallback), no run clock
-// (neutral CRUISE pace), and no cycle counts.
+// In-process memory — an optimization, never a correctness dependency.
+// Everything below must work (conservatively) on empty memory: a cold
+// process has no tick buffer (stateless A fallback), no run clock (neutral
+// CRUISE pace), and no cycle counts.
 // ---------------------------------------------------------------------------
 
 function createMemory() {
   return {
-    firstSeenTs: null, // run-clock anchor: timestamp of the first call ever
+    firstSeenTs: null, // run-clock anchor (F6: pristine-account calls only)
     markets: new Map(), // marketId -> market state
     cycleEvents: [], // timestamps of observed completed cycles (all markets)
+    expensiveUsed: 0, // F9: expensive-class entries issued this run
   };
 }
 
@@ -238,7 +312,6 @@ function marketState(mem, marketId) {
       lastPos: null, // position snapshot for THIS market from the prior call
       cycles: 0, // completed cycles observed in this market
       lastSellTs: null, // observation timestamp of our last SELL here
-      harvest: false, // current open position (if any) was a harvest buy
       lastSeen: 0,
     };
     mem.markets.set(marketId, st);
@@ -264,13 +337,12 @@ function recordObservation(mem, obs) {
   const cutoff = obs.timestamp - TICK_RETENTION_SEC;
   while (ticks.length && ticks[0].t < cutoff) ticks.shift();
 
-  // Cycle detection for this market.
-  const currPos = (obs.position && obs.position.market_id === obs.marketId)
+  // Cycle detection for this market (F10: String()-coerced id comparison).
+  const currPos = (obs.position && String(obs.position.market_id) === obs.marketId)
     ? obs.position
     : null;
   if (st.lastPos && !currPos) {
     st.cycles += 1;
-    st.harvest = false;
     mem.cycleEvents.push(obs.timestamp);
   }
   st.lastPos = currPos
@@ -285,12 +357,12 @@ function recordObservation(mem, obs) {
       }
     }
   }
-  const evCutoff = obs.timestamp - 7200;
+  const evCutoff = obs.timestamp - EVENT_RETENTION_SEC;
   while (mem.cycleEvents.length && mem.cycleEvents[0] < evCutoff) mem.cycleEvents.shift();
 }
 
 // ---------------------------------------------------------------------------
-// Realized window average A from the tick buffer (Part C).
+// Realized window average A from the tick buffer.
 //
 // The settlement window is [close-60, close], close = timestamp + tau.
 // A is the time-weighted (trapezoidal) average of ticks inside the elapsed
@@ -348,7 +420,7 @@ function windowAverage(st, now, tau, S, sigmaVol) {
 }
 
 // ---------------------------------------------------------------------------
-// Probability model (Part B formulas; Part C combined sigma).
+// Probability model.
 //   sigma_comb = max( sqrt((1.25*sigma_TWAP)^2 + (1.25*sigma_A_proj)^2), 3.5 )
 // With full A coverage sigma_A_proj ≈ 0 and sigma_comb reduces to sigma_eff
 // = max(1.25*sigma_TWAP, 3.5). The 1.25 factor is applied to the A error as
@@ -377,26 +449,27 @@ function modelProbability(obs, win) {
 }
 
 // ---------------------------------------------------------------------------
-// Pace / mu controller (Part E).
+// Pace / mu controller.
 //
 // State: V_done (account.eligibleVolumeUsd), cycles done/needed, and the
-// memory run clock. Recent completion rate comes from memory cycle events
-// (last hour), falling back to completedCycles / elapsed. The pace ratio
-//   rho = (rate * remaining) / cyclesNeeded
-// selects the mode; mu is the single volume shadow price that prices both
-// entries and exits:
-//   BANK   (rho safely above the ~98-99% line): mu = 0 — never pay for
-//          volume; surplus setups may be harvested to settlement instead.
+// memory run clock. The completion rate (F2) is estimated from memory
+// cycle events ONLY, as min(lifetime rate, last-3h rate) — v3's fallback
+// (last hour empty -> lifetime average of the ACCOUNT's completedCycles)
+// let a drought read as a surplus. rho = (rate * remaining) / cyclesNeeded
+// selects the mode; mu is the single volume shadow price for entries:
+//   BANK   (rho safely above the ~98-99% line AND elapsed >= 2h AND
+//          >= 12 memory cycles): mu = 0 — never pay for volume.
 //   CRUISE (0.9 <= rho < BANK line): mu = 0.002.
 //   SPEND  (rho < 0.9): mu = min(0.006, free cash / V_rem), where free cash
 //          is cash above one max buy ($4.96) plus a $0.70 stop reserve.
-// Unknown clock (cold memory) -> neutral CRUISE values.
+// Unknown clock (no pristine anchor yet, F6) -> neutral CRUISE values.
 // ---------------------------------------------------------------------------
 
 function paceState(obs, mem) {
   const Vrem = Math.max(0, obs.targetVolume - obs.volume);
   const cyclesNeeded = Math.ceil(Vrem / CYCLE_VOLUME_REF);
-  const base = { Vrem, cyclesNeeded, rho: null, remaining: null, elapsed: null, clockKnown: false };
+  const memCycles = mem.cycleEvents.length;
+  const base = { Vrem, cyclesNeeded, memCycles, rho: null, remaining: null, elapsed: null, clockKnown: false };
 
   if (mem.firstSeenTs === null) {
     return { ...base, mode: 'CRUISE', mu: MU_CRUISE };
@@ -405,20 +478,23 @@ function paceState(obs, mem) {
   const elapsed = clamp(obs.timestamp - mem.firstSeenTs, 0, runSec);
   const remaining = runSec - elapsed;
 
-  const recentWindow = clamp(elapsed, 1, 3600);
-  const hourAgo = obs.timestamp - 3600;
-  let recent = 0;
-  for (const t of mem.cycleEvents) if (t >= hourAgo) recent += 1;
-  const rate = recent > 0
-    ? recent / recentWindow
-    : obs.completedCycles / Math.max(elapsed, 1);
+  // F2 rate: min(lifetime, last-3h), memory events only; 0 if none.
+  let rate = 0;
+  if (memCycles > 0) {
+    const rateLifetime = memCycles / Math.max(elapsed, 1);
+    const win3h = clamp(elapsed, 1, 3 * 3600);
+    const t3 = obs.timestamp - 3 * 3600;
+    let ev3 = 0;
+    for (const t of mem.cycleEvents) if (t >= t3) ev3 += 1;
+    rate = Math.min(rateLifetime, ev3 / win3h);
+  }
 
   const rho = cyclesNeeded > 0 ? (rate * remaining) / cyclesNeeded : Infinity;
   const bankThreshold = cyclesNeeded <= 5 ? BANK_RHO_SMALL
     : cyclesNeeded < 20 ? BANK_RHO_MID
     : BANK_RHO_LARGE;
 
-  if (rho >= bankThreshold) {
+  if (rho >= bankThreshold && elapsed >= BANK_MIN_ELAPSED_SEC && memCycles >= BANK_MIN_CYCLES) {
     return { ...base, mode: 'BANK', mu: 0, rho, remaining, elapsed, clockKnown: true };
   }
   if (rho >= 0.9) {
@@ -431,8 +507,8 @@ function paceState(obs, mem) {
   return { ...base, mode: 'SPEND', mu, rho, remaining, elapsed, clockKnown: true };
 }
 
-// Expected exit bid used to price entries (Part D gate 2): the ladder rung
-// a position entered now can realistically be sold at.
+// Expected exit bid used to price entries: the ladder rung a position
+// entered now can realistically be sold at.
 function expectedExitBid(tau) {
   if (tau >= 40) return 0.99;
   if (tau >= 25) return 0.985;
@@ -444,8 +520,8 @@ function zGate(tau, numerator) {
 }
 
 // ---------------------------------------------------------------------------
-// Request normalization — the REAL schema only (Part A). Returns null when
-// an essential structural field is missing or unparseable (-> 200 HOLD).
+// Request normalization — the REAL schema only. Returns null when an
+// essential structural field is missing or unparseable (-> 200 HOLD).
 // Reference *validity* (staleness / provisional) is a separate gate below.
 // ---------------------------------------------------------------------------
 
@@ -511,8 +587,8 @@ function normalizeRequest(body) {
   };
 }
 
-// Reference validity gate (Part A): the contract instructs bots to reject
-// stale or provisional reference data rather than infer the unobservable.
+// Reference validity gate: the contract instructs bots to reject stale or
+// provisional reference data rather than infer the unobservable.
 function referenceValid(obs) {
   if (obs.S === null || obs.K === null || obs.S <= 0 || obs.K <= 0) return false;
   if (obs.refProvisional) return false;
@@ -523,113 +599,124 @@ function referenceValid(obs) {
 }
 
 // ---------------------------------------------------------------------------
-// Exit logic (Part F), priority order:
-//   1. deadline guard   2. crossing close   3. harvest hold
-//   4. two-tier stop-loss   5. normal ladder
-// (If the crossing is projected but the bid is below the demanded price, the
-// ladder is skipped — do not dump the crossing cycle cheap while time
-// remains — but the stop-loss and deadline guard still apply.)
+// Exit logic, priority order:
+//   1. crossing close (demanded bid steps down near the deadline, F7)
+//   2. two-tier stop-loss (F5 hard stop)
+//   3. normal ladder (F4: VWAP price test + full-depth requirement)
+// While a crossing is projected but the exit price is below the demanded
+// bid, the ladder is skipped — do not dump the crossing cycle cheap while
+// time remains — but the stop-loss still applies.
+// All price tests use the F4 depth-weighted average bid (VWAP) for the
+// held shares, except the hard stop on insufficient depth (top bid, F5).
 // ---------------------------------------------------------------------------
 
-function stopLossFires(obs, pos, model, bid) {
+function stopLossFires(obs, pos, model, ev) {
   const pHold = pos.outcome === 'YES' ? model.pYes : 1 - model.pYes;
-  // Hard stop (both coverage regimes): model has collapsed; sell only if the
-  // book still pays within 0.08 of model value — never dump into a void.
-  if (pHold < 0.85 && bid >= pHold - 0.08 && bid > 0.01) {
-    return `hard stop-loss: held-side p ${pHold.toFixed(3)} < 0.85, bid ${bid} >= p - 0.08`;
+  // F5 hard stop: the model has collapsed. Sell at any realizable price at
+  // or above the survival floor max(0.30, p - 0.25) — v3 required the book
+  // to agree with the model (bid >= p - 0.08), which is exactly false in a
+  // real reversal, so the position rode to $0. Price basis: depth-VWAP
+  // when depth covers the position, else the top bid. If no bid reaches
+  // the floor, HOLD — the book is gone and settlement is the only path.
+  if (pHold < 0.85) {
+    const floor = Math.max(HARD_STOP_ABS_FLOOR, pHold - HARD_STOP_TOL);
+    const pxTest = ev.full ? ev.vwap : ev.topBid;
+    if (pxTest !== null && pxTest >= floor) {
+      return `hard stop-loss: held-side p ${pHold.toFixed(3)} < 0.85, exit px ${pxTest} >= floor ${floor.toFixed(3)}`;
+    }
   }
-  // Soft stop.
+  // Soft stop (price basis: depth-VWAP over the sellable shares).
   if (model.coverage >= 0.8) {
-    if (pHold < 0.95 && bid >= pHold - 0.03) {
-      return `soft stop-loss: held-side p ${pHold.toFixed(3)} < 0.95, bid ${bid} >= p - 0.03`;
+    if (pHold < 0.95 && ev.vwap !== null && ev.vwap >= pHold - 0.03) {
+      return `soft stop-loss: held-side p ${pHold.toFixed(3)} < 0.95, vwap ${ev.vwap} >= p - 0.03`;
     }
   } else {
     // Without a trustworthy A the model's late-window p whipsaws; use the
-    // market itself: bid has fallen >= 0.04 below our entry price proxy
+    // market itself: VWAP has fallen >= 0.04 below our entry price proxy
     // (buy_gross / shares) while still >= 0.90.
     const entryPx = pos.shares > 0 ? pos.buy_gross_usd / pos.shares : null;
-    if (entryPx !== null && entryPx > 0 && bid <= entryPx - 0.04 && bid >= 0.90) {
-      return `soft stop-loss (market): bid ${bid} <= entry ${entryPx.toFixed(3)} - 0.04`;
+    if (entryPx !== null && entryPx > 0 && ev.vwap !== null && ev.vwap <= entryPx - 0.04 && ev.vwap >= 0.90) {
+      return `soft stop-loss (market): vwap ${ev.vwap} <= entry ${entryPx.toFixed(3)} - 0.04`;
     }
   }
   return null;
 }
 
-function decideExit(obs, pos, model, pace, st) {
+function decideExit(obs, pos, model, pace) {
   const book = obs.books[pos.outcome];
-  const bid = bestBid(book);
-  if (bid === null) {
+  const ev = exitEval(book, pos.shares);
+  if (ev.topBid === null || ev.vwap === null) {
     return { body: { action: 'HOLD' }, reason: 'holding: no bid on held side' };
   }
   const remaining = pace.remaining; // null when the clock is unknown
 
-  // 1. Deadline guard: terminal-flat insurance in the last 30 minutes.
-  if (remaining !== null && remaining < DEADLINE_REMAINING_SEC && bid >= DEADLINE_BID_MIN) {
-    return { body: { action: 'SELL' }, reason: `deadline guard: ${remaining.toFixed(0)}s left in run, bid ${bid} >= ${DEADLINE_BID_MIN}` };
-  }
-
-  // 2. Crossing close: eligible volume jumps by buy_gross + sell_gross when
-  // this cycle closes (the open cycle's buy leg is NOT yet in
-  // eligibleVolumeUsd). Demand ladder prices unless < 45 min remain.
-  const projected = obs.volume + pos.buy_gross_usd + pos.shares * bid;
+  // 1. Crossing close: eligible volume jumps by buy_gross + sell_gross
+  // when this cycle closes (the open cycle's buy leg is NOT yet in
+  // eligibleVolumeUsd). The demanded bid steps down as the deadline
+  // approaches (F7): 0.99 normally, 0.95 inside 45 min, then — only when
+  // this sale completes the crossing — 0.90 inside 30 min and 0.50 inside
+  // the final 2 min. Qualification is a moment, not an end state: there
+  // is no separate "dump to get flat" rule.
+  const projected = obs.volume + pos.buy_gross_usd + ev.vwap * ev.filledShares;
   const crossingPending = projected >= obs.targetVolume;
   if (crossingPending) {
-    const needBid = (remaining !== null && remaining < CROSSING_FORCED_REMAINING_SEC)
-      ? CROSSING_BID_FORCED
-      : CROSSING_BID_RICH;
-    if (bid >= needBid) {
-      return { body: { action: 'SELL' }, reason: `crossing close: projected volume ${projected.toFixed(2)} >= ${obs.targetVolume}, bid ${bid} >= ${needBid}` };
+    let needBid = CROSSING_BID_RICH;
+    if (remaining !== null) {
+      if (remaining < CROSSING_FINAL_SEC) needBid = CROSSING_FINAL_BID;
+      else if (remaining < CROSSING_LATE_SEC) needBid = CROSSING_LATE_BID;
+      else if (remaining < CROSSING_FORCED_REMAINING_SEC) needBid = CROSSING_BID_FORCED;
+    }
+    if (ev.vwap >= needBid) {
+      return { body: { action: 'SELL' }, reason: `crossing close: projected volume ${projected.toFixed(2)} >= ${obs.targetVolume}, vwap ${ev.vwap} >= ${needBid}` };
     }
   }
 
-  // 4 (before 3's hold): stop-loss applies to harvest positions too.
-  const stopReason = stopLossFires(obs, pos, model, bid);
-
-  // 3. Harvest positions are cash plays: hold to settlement, exit only via
-  // the stop rules or the deadline guard — never sell them for volume.
-  if (st.harvest) {
-    if (stopReason) return { body: { action: 'SELL' }, reason: stopReason };
-    return { body: { action: 'HOLD' }, reason: 'harvest position: holding to settlement' };
-  }
-
-  // 4. Stop-loss (normal positions).
+  // 2. Stop-loss (applies also while a crossing is pending).
+  const stopReason = stopLossFires(obs, pos, model, ev);
   if (stopReason) {
     return { body: { action: 'SELL' }, reason: stopReason };
   }
 
-  // 5. Normal ladder — evaluated every call, so bid >= 0.99 sells at any tau.
-  // Skipped while a crossing is pending below its demanded price.
+  // 3. Normal ladder — evaluated every call, so a 0.99 VWAP sells at any
+  // tau. Skipped while a crossing is pending below its demanded price.
+  // F4: an ordinary ladder sell additionally requires full visible bid
+  // depth — a partial exit that strands < 5 shares is worse than waiting.
   if (!crossingPending) {
     const reservation = obs.tau > LADDER_TAU_HIGH ? 0.99
       : obs.tau > LADDER_TAU_LOW ? 0.985
       : (pace.mode === 'SPEND' ? 0.97 : 0.98);
-    if (bid >= reservation) {
-      return { body: { action: 'SELL' }, reason: `ladder close: tau ${obs.tau}, bid ${bid} >= ${reservation} (${pace.mode})` };
+    if (ev.full && ev.vwap >= reservation) {
+      return { body: { action: 'SELL' }, reason: `ladder close: tau ${obs.tau}, vwap ${ev.vwap} >= ${reservation} (${pace.mode})` };
     }
   }
 
-  // 6. Otherwise hold — including riding a near-certain position to
+  // 4. Otherwise hold — including riding a near-certain position to
   // settlement at tau <= 5 rather than selling below reservation: a settled
   // cycle's $0 volume is cheaper than a firesale.
   return {
     body: { action: 'HOLD' },
     reason: crossingPending
       ? 'crossing pending: holding for a better bid'
-      : 'holding (no deadline, crossing, stop, or ladder rule met)',
+      : 'holding (no crossing, stop, or ladder rule met)',
   };
 }
 
 // ---------------------------------------------------------------------------
-// Entry logic (Parts D, E harvest, G recovery) — flat only.
+// Entry logic — flat only.
 // ---------------------------------------------------------------------------
 
-function decideEntry(obs, model, pace, st) {
+function decideEntry(obs, model, pace, st, mem) {
   const { tau } = obs;
   if (tau < ENTRY_TAU_MIN || tau > ENTRY_TAU_MAX) {
     return { body: { action: 'HOLD' }, reason: `tau ${tau} outside entry zones [${ENTRY_TAU_MIN}, 60] / (60, ${ENTRY_TAU_MAX}]` };
   }
   if (pace.Vrem <= 0) {
     return { body: { action: 'HOLD' }, reason: 'volume target already reached' };
+  }
+  // F7(c): no new entries in the run's final 600 s (clock known) — a cycle
+  // opened there cannot be managed to a clean crossing.
+  if (pace.clockKnown && pace.remaining !== null && pace.remaining < ENTRY_DEADLINE_BLOCK_SEC) {
+    return { body: { action: 'HOLD' }, reason: `entries blocked: ${pace.remaining.toFixed(0)}s left in run (< ${ENTRY_DEADLINE_BLOCK_SEC})` };
   }
   if (st.cycles >= MAX_CYCLES_PER_MARKET) {
     return { body: { action: 'HOLD' }, reason: `per-market cycle cap (${MAX_CYCLES_PER_MARKET}) reached` };
@@ -648,112 +735,136 @@ function decideEntry(obs, model, pace, st) {
   if (ask > ASK_HARD_CAP) {
     return { body: { action: 'HOLD' }, reason: `fav ask ${ask} > hard cap ${ASK_HARD_CAP}` };
   }
-  const pFav = favYes ? model.pYes : 1 - model.pYes;
   const zFav = Math.abs(model.z);
   const cashCap = Math.min(obs.cash, obs.maxBuy);
+  const bExp = expectedExitBid(tau);
+  const aAfford = maxAffordableAsk(cashCap);
+  const aLimit0 = Math.min(ASK_HARD_CAP, maxGateAsk(bExp, 0), aAfford);
+  const aLimitMu = Math.min(ASK_HARD_CAP, maxGateAsk(bExp, pace.mu), aAfford);
 
-  // ---- Recovery mode (Part G): cash below the cost of 5 shares @ 0.98.
-  // Rebuild trades only: must afford exactly 5 shares at the current ask,
-  // pass the strict z gate, and clear a settlement-EV margin; they are
-  // marked harvest (held to settlement for max cash).
+  // Depth gates shared by every entry path: ask depth within the limit
+  // price must cover 5 shares, and there must be immediate exit depth:
+  // >= 5 shares of bids at most one tick (0.01) below the entry ask (the
+  // house bot's immediate-exit requirement; see README note).
+  const depthOk = (limit) => {
+    if (askDepthWithin(book, limit) < MIN_SHARES) {
+      return `ask depth within limit ${limit.toFixed(3)} < ${MIN_SHARES} shares`;
+    }
+    const exitLevel = Math.max(ask - 0.01, 0.90);
+    if (bidDepthAtOrAbove(book, exitLevel) < MIN_SHARES) {
+      return `no immediate exit depth: < ${MIN_SHARES} shares bid at >= ${exitLevel.toFixed(2)}`;
+    }
+    return null;
+  };
+
+  // ---- Recovery mode (F8): cash below the cost of 5 shares @ 0.97.
+  // Recovery entries are NORMAL cycles: strict z gate, round-trip gate at
+  // mu = 0, exactly 5 shares affordable at the current ask, F1 sizing —
+  // and they exit through the normal ladder/stops. (v3 marked them
+  // harvest / hold-to-settlement; that turned a small bankroll into a
+  // sequence of all-or-nothing settlement bets.)
   if (obs.cash < RECOVERY_TRIGGER_CASH) {
     if (obs.cash < RECOVERY_MIN_CASH) {
       return { body: { action: 'HOLD' }, reason: `recovery: cash ${obs.cash.toFixed(2)} < ${RECOVERY_MIN_CASH} floor` };
     }
-    let G = zGate(tau, 150);
-    if (ask < TAIL_ASK) G *= 2;
-    if (zFav < G) {
-      return { body: { action: 'HOLD' }, reason: `recovery: z_fav ${zFav.toFixed(2)} < ${G.toFixed(2)}` };
+    let Gr = zGate(tau, 150);
+    if (ask < TAIL_ASK) Gr *= 2;
+    if (zFav < Gr) {
+      return { body: { action: 'HOLD' }, reason: `recovery: z_fav ${zFav.toFixed(2)} < ${Gr.toFixed(2)} (strict)` };
     }
-    const aAff = maxAffordableAsk(cashCap);
-    if (aAff < ask) {
-      return { body: { action: 'HOLD' }, reason: `recovery: cannot afford ${MIN_SHARES} shares at ask ${ask} (affordable up to ${aAff.toFixed(3)})` };
+    if (aAfford < ask) {
+      return { body: { action: 'HOLD' }, reason: `recovery: cannot afford ${MIN_SHARES} shares at ask ${ask} (affordable up to ${aAfford.toFixed(3)})` };
     }
-    if (pFav - buyCostPerShare(ask) <= EV_MARGIN) {
-      return { body: { action: 'HOLD' }, reason: `recovery: settlement-EV margin ${(pFav - buyCostPerShare(ask)).toFixed(4)} <= ${EV_MARGIN}` };
+    if (aLimit0 < ask) {
+      return { body: { action: 'HOLD' }, reason: `recovery: round-trip gate at mu=0: limit ask ${aLimit0.toFixed(4)} < ask ${ask}` };
     }
-    if (askDepthWithin(book, ask) < MIN_SHARES) {
-      return { body: { action: 'HOLD' }, reason: 'recovery: ask depth < 5 shares' };
-    }
-    const maxCashUsd = floorCents(MIN_SHARES * buyCostPerShare(aAff));
+    const dFail = depthOk(aLimit0);
+    if (dFail) return { body: { action: 'HOLD' }, reason: `recovery: ${dFail}` };
+    const maxCashUsd = sizeMaxCash(aLimit0, obs);
     if (maxCashUsd <= 0) {
       return { body: { action: 'HOLD' }, reason: 'recovery: non-positive size' };
     }
     return {
       body: { action: 'BUY', outcome, maxCashUsd },
-      reason: `recovery rebuild ${outcome}: ask ${ask}, z ${zFav.toFixed(2)}, EV margin ${(pFav - buyCostPerShare(ask)).toFixed(4)} (harvest)`,
-      harvest: true,
+      reason: `recovery entry ${outcome}: ask ${ask}, z ${zFav.toFixed(2)} >= ${Gr.toFixed(2)}, normal cycle at mu=0`,
     };
   }
 
-  // ---- Normal entry (Part D).
-  // Gate 1: z. SPEND may use the loose 90/tau numerator ONLY with a
-  // trustworthy realized A (coverage >= 0.8); stateless, keep 150/tau.
-  const looseZ = pace.mode === 'SPEND' && model.coverage >= 0.8;
+  // ---- Gate 1: z. The SPEND loose gate (90/tau) is evidence-locked (F3):
+  // coverage >= 0.8 alone is met almost immediately, so it additionally
+  // requires a known clock with >= 1h elapsed, >= 5 memory cycles, and
+  // rho < 0.9. Otherwise every mode uses the strict 150/tau gate.
+  const looseZ = pace.mode === 'SPEND'
+    && model.coverage >= 0.8
+    && pace.clockKnown
+    && pace.elapsed !== null && pace.elapsed >= LOOSE_MIN_ELAPSED_SEC
+    && pace.memCycles >= LOOSE_MIN_CYCLES
+    && pace.rho !== null && pace.rho < 0.9;
   let G = zGate(tau, looseZ ? 90 : 150);
   if (ask < TAIL_ASK) G *= 2; // tail protection
   if (zFav < G) {
     return { body: { action: 'HOLD' }, reason: `z_fav ${zFav.toFixed(2)} < ${G.toFixed(2)} (${pace.mode}, coverage ${model.coverage.toFixed(2)})` };
   }
 
-  // Gate 2 + sizing: the limit ask is the largest ask passing BOTH the
-  // round-trip gate (priced against the tau-dependent expected exit bid,
-  // credited mu per $1 of cycle volume) and the 5-share affordability cap.
-  const bExp = expectedExitBid(tau);
-  const aLimit = Math.min(
-    ASK_HARD_CAP,
-    maxGateAsk(bExp, pace.mu),
-    maxAffordableAsk(cashCap),
-  );
-
-  if (aLimit < ask) {
-    // ---- Harvest alternative (Part E, BANK only): a surplus setup that
-    // fails the round-trip gate may still be a settlement hold if it passes
-    // the stricter 180/tau z gate and a settlement-EV margin. Never on an
-    // unknown or freshly anchored clock (surplus cannot be verified).
-    if (pace.mode === 'BANK' && pace.clockKnown && pace.elapsed !== null
-      && pace.elapsed >= HARVEST_MIN_ELAPSED_SEC) {
-      let Gh = zGate(tau, 180);
-      if (ask < TAIL_ASK) Gh *= 2;
-      const aAff = maxAffordableAsk(cashCap);
-      if (zFav >= Gh && aAff >= ask
-        && pFav - buyCostPerShare(ask) > EV_MARGIN
-        && askDepthWithin(book, aAff) >= MIN_SHARES) {
-        const maxCashUsd = floorCents(MIN_SHARES * buyCostPerShare(Math.min(ASK_HARD_CAP, aAff)));
-        if (maxCashUsd > 0) {
-          return {
-            body: { action: 'BUY', outcome, maxCashUsd },
-            reason: `harvest ${outcome}: ask ${ask}, z ${zFav.toFixed(2)} >= ${Gh.toFixed(2)}, settlement-EV margin ${(pFav - buyCostPerShare(ask)).toFixed(4)} (BANK surplus)`,
-            harvest: true,
-          };
-        }
-      }
+  // ---- Normal entry: ask within the live-mu round-trip limit (this also
+  // covers every ask <= aLimit0, the mu=0 limit: cheap entries are never
+  // count-capped).
+  if (ask <= aLimitMu) {
+    const dFail = depthOk(aLimitMu);
+    if (dFail) return { body: { action: 'HOLD' }, reason: dFail };
+    const maxCashUsd = sizeMaxCash(aLimitMu, obs);
+    if (maxCashUsd <= 0) {
+      return { body: { action: 'HOLD' }, reason: 'non-positive size' };
     }
-    return { body: { action: 'HOLD' }, reason: `round-trip/affordability gate: limit ask ${aLimit.toFixed(4)} < ask ${ask} (b_exp ${bExp}, mu ${pace.mu.toFixed(4)}, ${pace.mode})` };
+    return {
+      body: { action: 'BUY', outcome, maxCashUsd },
+      reason: `entry ${outcome}: z ${zFav.toFixed(2)} >= ${G.toFixed(2)}, ask ${ask} <= limit ${aLimitMu.toFixed(4)} (b_exp ${bExp}, mu ${pace.mu.toFixed(4)}, ${pace.mode}, coverage ${model.coverage.toFixed(2)})`,
+    };
   }
 
-  // Gate 3: depth. Ask depth within the limit price must cover 5 shares,
-  // and there must be immediate exit depth: >= 5 shares of bids at most one
-  // tick (0.01) below the entry ask (the house bot's immediate-exit
-  // requirement; see README note on the >= 0.97 formulation).
-  if (askDepthWithin(book, aLimit) < MIN_SHARES) {
-    return { body: { action: 'HOLD' }, reason: `ask depth within limit ${aLimit.toFixed(3)} < ${MIN_SHARES} shares` };
+  // ---- Expensive class (F9): the ask is above the mu=0 limit AND above
+  // the live-mu limit, so the mu budget alone would never fund it (at run
+  // start mu ≈ 0.0043 keeps the 0.98 class shut until ~$341 of cheap
+  // volume is done). These entries are rationed by a cash count budget
+  // instead of banned. The outer bound is the gate at the controller's mu
+  // cap (MU_SPEND_CAP): the most the pace controller can ever authorize
+  // per $1 of volume; the count budget below does the actual rationing.
+  const aLimitOuter = Math.min(ASK_HARD_CAP, maxGateAsk(bExp, MU_SPEND_CAP), aAfford);
+  if (ask > aLimitOuter) {
+    return { body: { action: 'HOLD' }, reason: `round-trip/affordability gate: limit ask ${aLimitOuter.toFixed(4)} < ask ${ask} (b_exp ${bExp}, mu cap ${MU_SPEND_CAP}, ${pace.mode})` };
   }
-  const exitLevel = Math.max(ask - 0.01, 0.90);
-  if (bidDepthAtOrAbove(book, exitLevel) < MIN_SHARES) {
-    return { body: { action: 'HOLD' }, reason: `no immediate exit depth: < ${MIN_SHARES} shares bid at >= ${exitLevel.toFixed(2)}` };
+  if (tau < 40) {
+    return { body: { action: 'HOLD' }, reason: `expensive class: tau ${tau} < 40 (${pace.mode})` };
   }
-
-  // Gate 4: size = exactly 5 shares at the limit ask, fees included,
-  // rounded down to cents (aLimit >= ask leaves headroom for the rounding).
-  const maxCashUsd = floorCents(MIN_SHARES * buyCostPerShare(aLimit));
+  const bid = bestBid(book);
+  if (bid === null || bid < 0.97 || bidDepthAtOrAbove(book, 0.97) < MIN_SHARES) {
+    return { body: { action: 'HOLD' }, reason: `expensive class: need best bid >= 0.97 with >= ${MIN_SHARES} shares depth (bid ${bid})` };
+  }
+  let Gs = zGate(tau, 150); // strict gate, never the loose one
+  if (ask < TAIL_ASK) Gs *= 2;
+  if (zFav < Gs) {
+    return { body: { action: 'HOLD' }, reason: `expensive class: z_fav ${zFav.toFixed(2)} < ${Gs.toFixed(2)} (strict)` };
+  }
+  // Count budget: after paying for this expensive cycle, the remaining
+  // cash must still cover every other needed cycle at the cheap rate,
+  // on top of one max buy ($4.96) plus the $0.70 stop reserve.
+  const maxExpensive = Math.floor(
+    Math.max(0, obs.cash - FREE_CASH_FLOOR - STOP_RESERVE - CHEAP_CYCLE_COST * pace.cyclesNeeded)
+    / (EXPENSIVE_CYCLE_COST - CHEAP_CYCLE_COST),
+  );
+  if (mem.expensiveUsed >= maxExpensive) {
+    return { body: { action: 'HOLD' }, reason: `expensive class: count budget exhausted (${mem.expensiveUsed}/${maxExpensive})` };
+  }
+  const dFail = depthOk(aLimitOuter);
+  if (dFail) return { body: { action: 'HOLD' }, reason: `expensive class: ${dFail}` };
+  const maxCashUsd = sizeMaxCash(aLimitOuter, obs);
   if (maxCashUsd <= 0) {
-    return { body: { action: 'HOLD' }, reason: 'non-positive size' };
+    return { body: { action: 'HOLD' }, reason: 'expensive class: non-positive size' };
   }
+  mem.expensiveUsed += 1;
   return {
     body: { action: 'BUY', outcome, maxCashUsd },
-    reason: `entry ${outcome}: z ${zFav.toFixed(2)} >= ${G.toFixed(2)}, ask ${ask} <= limit ${aLimit.toFixed(4)} (b_exp ${bExp}, mu ${pace.mu.toFixed(4)}, ${pace.mode}, coverage ${model.coverage.toFixed(2)})`,
-    harvest: false,
+    reason: `expensive entry ${outcome}: ask ${ask} > mu limit ${aLimitMu.toFixed(4)}, within cap limit ${aLimitOuter.toFixed(4)}, count ${mem.expensiveUsed}/${maxExpensive} (b_exp ${bExp}, ${pace.mode})`,
   };
 }
 
@@ -770,13 +881,13 @@ function decide(obs, mem) {
 
   if (obs.position) {
     // A position in a DIFFERENT market: we cannot sell it here, and the
-    // one-position rule blocks buying. HOLD always.
-    if (obs.position.market_id !== obs.marketId) {
+    // one-position rule blocks buying. HOLD always. (F10: String() ids.)
+    if (String(obs.position.market_id) !== obs.marketId) {
       return { body: { action: 'HOLD' }, reason: 'position open in a different market' };
     }
-    return decideExit(obs, obs.position, model, pace, st);
+    return decideExit(obs, obs.position, model, pace);
   }
-  return decideEntry(obs, model, pace, st);
+  return decideEntry(obs, model, pace, st, mem);
 }
 
 // ---------------------------------------------------------------------------
@@ -809,8 +920,24 @@ export function createDecideServer() {
         send(200, { action: 'HOLD' }, 'malformed request or missing essential fields');
         return;
       }
-      // Anchor the run clock on the first structurally valid call.
-      if (mem.firstSeenTs === null) mem.firstSeenTs = obs.timestamp;
+      // F6: anchor the run clock ONLY on a pristine-account call (cash
+      // >= 9.99, zero volume, zero cycles, flat). A pre-run smoke test
+      // (whose sample account is pristine) would otherwise start the
+      // clock early; the re-anchor rule covers that case: while no cycle
+      // has been recorded, a pristine call more than 300 s after the
+      // current anchor replaces it (the real run's first call). Calls
+      // with a non-pristine account before any anchor leave the clock
+      // UNKNOWN (neutral pace) instead of corrupting it.
+      const pristine = obs.cash >= 9.99
+        && obs.volume === 0
+        && obs.completedCycles === 0
+        && obs.position === null;
+      if (pristine) {
+        if (mem.firstSeenTs === null) mem.firstSeenTs = obs.timestamp;
+        else if (mem.cycleEvents.length === 0 && obs.timestamp > mem.firstSeenTs + 300) {
+          mem.firstSeenTs = obs.timestamp;
+        }
+      }
 
       if (!referenceValid(obs)) {
         send(200, { action: 'HOLD' }, 'stale/provisional reference');
@@ -819,11 +946,9 @@ export function createDecideServer() {
       try {
         recordObservation(mem, obs);
         const result = decide(obs, mem);
-        // Book-keeping for memory: our own SELL arms the re-entry cooldown;
-        // a harvest BUY flags the position this market will show next.
+        // Book-keeping for memory: our own SELL arms the re-entry cooldown.
         const st = marketState(mem, obs.marketId);
         if (result.body.action === 'SELL') st.lastSellTs = obs.timestamp;
-        if (result.body.action === 'BUY') st.harvest = result.harvest === true;
         send(200, result.body, result.reason);
       } catch {
         send(200, { action: 'HOLD' }, 'internal error, safe hold');
@@ -837,6 +962,6 @@ const isMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv
 if (isMain) {
   const port = Number(process.env.PORT) || 8080;
   createDecideServer().listen(port, () => {
-    console.log(`yeno-bot v3 /decide listening on :${port}`);
+    console.log(`yeno-bot v3.1 /decide listening on :${port}`);
   });
 }
