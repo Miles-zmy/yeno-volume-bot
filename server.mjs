@@ -11,9 +11,15 @@
 // gross executed SELL notional FROM FULLY CLOSED CYCLES ONLY. Settlements,
 // redemptions, and unfinished positions add ZERO volume. Consequence: a
 // position held to settlement earns no volume at all — every cycle must be
-// closed by a SELL. The exit logic below is built around that: it always
-// prefers closing the cycle (profitably if possible, at a bounded salvage
-// loss near expiry if necessary) over letting it settle.
+// closed by a SELL before expiry to count.
+//
+// STRATEGY v2: everything is priced on the ROUND TRIP. v1 gated entries on
+// hold-to-settlement EV, but since every position must be sold early, the
+// round-trip fees (~2.2c/share) exceeded the spread v1 captured and it bled
+// cash, stalling around $700-850 of volume. v2's entry gate compares the
+// fee-included buy cost against the net proceeds of selling at 0.99, plus a
+// cash-budgeted lambda credit for the volume the cycle earns; exits follow
+// a time ladder and never firesale (holding to settlement is positive-EV).
 //
 // Run:  node server.mjs        (PORT env, default 8787)
 
@@ -36,41 +42,48 @@ const SIGMA_VOL_PER_USD = 0.00006; // sigma_vol = 0.006% of spot per sqrt(second
 const K_MULT = 1.25;               // multiplicative correction on sigma_TWAP
 const SIGMA_FLOOR = 3.5;           // $ noise floor on sigma_eff
 
-// Strategy thresholds (strict tier — the backtested configuration)
-const ENTRY_TAU_MIN = 15;          // enter only with 15..60 seconds remaining
+// Strategy thresholds (v2 — round-trip pricing; see header and README)
+const ENTRY_TAU_MIN = 20;          // enter only with 20..60 seconds remaining
 const ENTRY_TAU_MAX = 60;
-const STOP_LOSS_P = 0.80;          // bail if held-side model prob drops below
-const P_CAP = 0.999;               // never trust the model beyond 99.9%
+const STOP_LOSS_P = 0.80;          // stop-loss arms if held-side model prob drops below
+const STOP_LOSS_BAND = 0.08;       // ...but only sells if bid >= p - band (never dump into a collapsed book)
+
+// Round-trip entry gate. Net proceeds per share of SELLING at bid b are
+// b * (1 - 0.01 - 0.07*(1-b))  (1% fee + protocol fee, per share); at the
+// reference exit bid 0.99 that is 0.99 * 0.9893 = 0.979407 ≈ 0.9794.
+// Fee-included cost per share of BUYING at ask a is a * (1.08 - 0.07*a).
+const SELL_NET_AT_099 = 0.9794;    // net/share when selling at 0.99
+const REFERENCE_SELL_BID = 0.99;   // exit price the entry gate prices against
+const ASK_HARD_CAP = 0.98;         // never buy above 0.98, whatever lambda says
+const TAIL_ASK = 0.95;             // ask below this -> z threshold doubles (tail protection)
+
+// lambda: expected cash we may spend per $1 of volume a cycle earns.
+// lambda = min(lambda_pace, 0.8 * (cash - 2.5) / V_rem), floored at 0 — the
+// budget tightens automatically as cash falls, so churn loops cannot form.
+// lambda_pace comes from the pace state (see paceState below).
+const LAMBDA_PACE = { onPace: 0.002, behind: 0.004, severe: 0.006, noClock: 0.004 };
+const LAMBDA_CASH_FLOOR = 2.5;     // the last $2.50 of cash is untouchable budget-wise
+const LAMBDA_BUDGET_FRAC = 0.8;
+const FILL_RATE = 0.37;            // expected completed cycles per market (pace math)
 
 // Exit thresholds (see decide() for the priority order).
 const CROSSING_BID_MIN = 0.95;     // closing sell that completes $1,000
-const SELL_BID_TRIGGER = 0.985;    // normal profitable close
-const SALVAGE_TAU_1 = 10;          // near expiry: close at bid >= 0.93 ...
-const SALVAGE_BID_1 = 0.93;
-const SALVAGE_TAU_2 = 5;           // ... or, at the very end, bid >= 0.50
-const SALVAGE_BID_2 = 0.50;
+const LADDER_BID_HIGH = 0.99;      // tau > 30:        sell only at bid >= 0.99
+const LADDER_BID_MID = 0.985;      // 12 < tau <= 30:  sell at bid >= 0.985
+const LADDER_BID_LOW = 0.98;       // tau <= 12:       sell at bid >= 0.98 ...
+const LADDER_BID_LOW_BEHIND = 0.97; // ... or 0.97 when behind pace
+const LADDER_TAU_HIGH = 30;
+const LADDER_TAU_LOW = 12;
+// Deliberately NO salvage floor below the ladder's lowest rung: the v1
+// "sell at 0.93 / 0.50 near expiry just to bank volume" rules are deleted.
+// Holding to settlement is positive-EV; a settled cycle's $0 volume is
+// cheaper than a firesale.
 
-// PACE TIERS (primary mechanism — HEURISTIC beyond tier 1, NOT BACKTESTED):
-// Reaching $1,000 needs ~101 fully closed cycles (~$9.9 volume each) out of
-// 288 markets per 24h, so the strict backtested entry alone (~23 entries/day,
-// ~$230 volume) CANNOT qualify. Tier selection is driven by the required
-// volume per remaining market when a run clock is present:
-//   required <= $3.00 -> tier 1 strict : z >= 180/tau,        ask <= 0.98
-//   required <= $4.00 -> tier 2        : z >= max(3, 150/tau), ask <= 0.985
-//   required <= $5.00 -> tier 3        : z >= max(3, 120/tau), ask <= 0.99
-//   required >  $5.00 -> tier 4        : z >= max(3, 90/tau),  ask <= 0.99
-//                                        (+ re-entry churn; always allowed)
-// Without a run clock we default to tier 2: strict-only cannot reach the
-// volume target, so the default accepts the looser tier's risk (see README).
-// The fee-adjusted EV > 0 check applies in EVERY tier — a share whose
-// fee-adjusted cost >= model p is never bought, however loose the tier.
-const TIERS = [
-  { name: 'tier1-strict', zNum: 180, zFloor: false, askCap: 0.98 },
-  { name: 'tier2',        zNum: 150, zFloor: true,  askCap: 0.985 },
-  { name: 'tier3',        zNum: 120, zFloor: true,  askCap: 0.99 },
-  { name: 'tier4',        zNum: 90,  zFloor: true,  askCap: 0.99 },
-];
-const DEFAULT_TIER_IDX = 1;        // no run clock -> tier 2
+// Pace (see paceState below): pace loosens only the z gate and lambda_pace —
+// NEVER price. Price discipline is the round-trip gate plus the 0.98 hard
+// cap, and it holds in every pace state. (The v1 pace-tier table, which
+// loosened ask caps to 0.985/0.99 as pace worsened, is removed: loosening
+// price when behind is exactly how v1 burned its cash.)
 
 // Endgame: the $1,000 crossing must happen on a SELL while flat afterwards,
 // so a BUY must never itself push cumulative volume to >= $1,000.
@@ -184,17 +197,50 @@ function modelProbability({ tau, K, S, A }) {
 }
 
 // ---------------------------------------------------------------------------
+// Pace state
+// ---------------------------------------------------------------------------
+
+// Compares the cycles still needed against the opportunities still expected:
+//   required cycles = V_rem / (1.97 * min($5, cash))   [~buy+sell notional
+//                                                       per max-size cycle]
+//   expected        = remaining markets * FILL_RATE
+//   expected >= required * 1.15 -> on-pace        (lambda_pace 0.002, z 150/tau)
+//   expected >= required * 0.80 -> behind         (lambda_pace 0.004, z 90/tau)
+//   else                        -> severely behind (lambda_pace 0.006, z 90/tau)
+// Behind and severely behind share the same z gate; only lambda changes.
+// No run clock in the request: default to "behind" (lambda_pace 0.004).
+function paceState(req) {
+  const { cash, totalVolume, runRemainingSec } = req;
+  if (runRemainingSec === undefined) {
+    return { name: 'no-clock (behind default)', lambdaPace: LAMBDA_PACE.noClock, zNum: 90, behind: true };
+  }
+  const Vrem = Math.max(0, VOLUME_TARGET - totalVolume);
+  const perCycleVolume = 1.97 * Math.min(MAX_BUY_USD, cash);
+  const requiredCycles = perCycleVolume > 0 ? Vrem / perCycleVolume : Infinity;
+  const expected = (runRemainingSec / MARKET_PERIOD_SEC) * FILL_RATE;
+  if (expected >= requiredCycles * 1.15) {
+    return { name: 'on-pace', lambdaPace: LAMBDA_PACE.onPace, zNum: 150, behind: false };
+  }
+  if (expected >= requiredCycles * 0.8) {
+    return { name: 'behind', lambdaPace: LAMBDA_PACE.behind, zNum: 90, behind: true };
+  }
+  return { name: 'severely behind', lambdaPace: LAMBDA_PACE.severe, zNum: 90, behind: true };
+}
+
+// ---------------------------------------------------------------------------
 // Decision
 // ---------------------------------------------------------------------------
 
 function decide(req) {
   const { tau, K, S, A, cash, totalVolume, position } = req;
   const { projAvg, z, pYes } = modelProbability(req);
+  const pace = paceState(req);
 
   // ---- Holding a position: exit logic only ----
   // Priority order matters. Volume counts ONLY from fully closed cycles, so
-  // letting a position settle scores $0 of volume — closing is the default,
-  // holding is the exception.
+  // a position must be sold before expiry for the cycle to count — but v2
+  // never firesales: holding to settlement is positive-EV, so we sell only
+  // at ladder prices, on a priced stop-loss, or for the crossing close.
   if (position) {
     const heldBid = position.outcome === 'YES' ? req.yesBid : req.noBid;
     const pHeld = position.outcome === 'YES' ? pYes : 1 - pYes;
@@ -205,27 +251,26 @@ function decide(req) {
     if (totalVolume + sellNotional >= VOLUME_TARGET && heldBid >= CROSSING_BID_MIN) {
       return { body: { action: 'SELL' }, reason: `crossing sell: volume ${totalVolume} + ${sellNotional.toFixed(2)} >= ${VOLUME_TARGET}, bid ${heldBid} >= ${CROSSING_BID_MIN}` };
     }
-    // (b) Normal profitable close into strength.
-    if (heldBid >= SELL_BID_TRIGGER) {
-      return { body: { action: 'SELL' }, reason: `exit: held bid ${heldBid} >= ${SELL_BID_TRIGGER}` };
+    // (b) Time-laddered profit close: the less time remains, the lower the
+    // bid we accept — but the ladder's lowest rung (0.98, or 0.97 when
+    // behind pace) is also the salvage floor. There is no cheaper salvage:
+    // never sell below it just to bank volume.
+    const ladderBid = tau > LADDER_TAU_HIGH ? LADDER_BID_HIGH
+      : tau > LADDER_TAU_LOW ? LADDER_BID_MID
+      : (pace.behind ? LADDER_BID_LOW_BEHIND : LADDER_BID_LOW);
+    if (heldBid >= ladderBid) {
+      return { body: { action: 'SELL' }, reason: `ladder close: tau ${tau}, bid ${heldBid} >= ${ladderBid} (${pace.name})` };
     }
-    // (c) Stop-loss: the model no longer believes in the held side.
-    if (pHeld < STOP_LOSS_P && heldBid > 0.01) {
-      return { body: { action: 'SELL' }, reason: `stop-loss: held-side model p ${pHeld.toFixed(3)} < ${STOP_LOSS_P}` };
+    // (c) Stop-loss WITH a price condition: the model no longer believes in
+    // the held side, AND the book still pays close to model value. If the
+    // bid has collapsed far below p, dumping crystallizes the full loss —
+    // hold instead and re-evaluate on the next call.
+    if (pHeld < STOP_LOSS_P && heldBid >= pHeld - STOP_LOSS_BAND && heldBid > 0.01) {
+      return { body: { action: 'SELL' }, reason: `stop-loss: held-side p ${pHeld.toFixed(3)} < ${STOP_LOSS_P}, bid ${heldBid} >= p - ${STOP_LOSS_BAND} (${(pHeld - STOP_LOSS_BAND).toFixed(3)})` };
     }
-    // (d) Salvage close near expiry: a cycle that settles adds $0 volume,
-    // while closing banks ~$9+ of volume (buy + sell notional). Qualification
-    // requires the volume; cash ranking only matters among qualifiers. So
-    // near expiry we accept a bounded loss to make the cycle count.
-    if (tau <= SALVAGE_TAU_1 && heldBid >= SALVAGE_BID_1) {
-      return { body: { action: 'SELL' }, reason: `salvage close: tau ${tau} <= ${SALVAGE_TAU_1}, bid ${heldBid} >= ${SALVAGE_BID_1} (settlement would score $0 volume)` };
-    }
-    if (tau <= SALVAGE_TAU_2 && heldBid >= SALVAGE_BID_2) {
-      return { body: { action: 'SELL' }, reason: `salvage close (last seconds): tau ${tau} <= ${SALVAGE_TAU_2}, bid ${heldBid} >= ${SALVAGE_BID_2} (settlement would score $0 volume)` };
-    }
-    // (e) Hold — only while there is still time and price room for a better
-    // close (or a settlement we genuinely cannot avoid).
-    return { body: { action: 'HOLD' }, reason: 'holding for a better close' };
+    // (d) Hold: holding to settlement is positive-EV. Do not sell cheap for
+    // volume — a settled cycle's $0 volume is cheaper than a firesale.
+    return { body: { action: 'HOLD' }, reason: 'holding (no crossing, ladder rung, or priced stop-loss met)' };
   }
 
   // ---- Flat: entry logic ----
@@ -237,46 +282,43 @@ function decide(req) {
   const outcome = favYes ? 'YES' : 'NO';
   const ask = favYes ? req.yesAsk : req.noAsk;
   const zFav = Math.abs(z);
-  const pFav = Math.min(normCdf(zFav), P_CAP);
+  const mode = pace.name;
 
-  // Thresholds come from the pace tier (see TIERS note above). Tier 1's z
-  // threshold is 180/tau, NOT a flat 3: the original backtest measured
-  // "z >= 3" on an un-factored sigma (without the tau/60 term); on the
-  // corrected sigma the same dollar-distance rule is z >= 180/tau. A flat
-  // z >= 3 on the corrected sigma is a looser, untested rule — the looser
-  // tiers approach it only via their zNum/tau with a floor of 3, and only
-  // when pace demands the volume.
-  let tierIdx = DEFAULT_TIER_IDX;
-  let paceNote = 'no run clock, default tier';
-  if (req.runRemainingSec !== undefined) {
-    const remainingVolume = Math.max(0, VOLUME_TARGET - totalVolume);
-    const remainingMarkets = req.runRemainingSec / MARKET_PERIOD_SEC;
-    const requiredPerMarket = remainingMarkets > 0
-      ? remainingVolume / remainingMarkets
-      : (remainingVolume > 0 ? Infinity : 0);
-    tierIdx = requiredPerMarket <= 3.00 ? 0
-      : requiredPerMarket <= 4.00 ? 1
-      : requiredPerMarket <= 5.00 ? 2
-      : 3;
-    paceNote = `required/market ${requiredPerMarket === Infinity ? 'inf' : requiredPerMarket.toFixed(2)}`;
+  const Vrem = VOLUME_TARGET - totalVolume;
+  if (Vrem <= 0) {
+    return { body: { action: 'HOLD' }, reason: 'volume target already reached' };
   }
-  const tier = TIERS[tierIdx];
-  const askCap = tier.askCap;
-  const zMin = tier.zFloor ? Math.max(3, tier.zNum / tau) : tier.zNum / tau;
-  const mode = `${tier.name} (${paceNote})`;
 
+  // z gate: pace loosens z only, never price. Tail protection: a very low
+  // ask usually means the market believes volatility is higher than our
+  // constant sigma, so the same dollar distance is less significant —
+  // double the z threshold below TAIL_ASK.
+  let zMin = Math.max(3, pace.zNum / tau);
+  if (ask < TAIL_ASK) zMin *= 2;
   if (zFav < zMin) {
     return { body: { action: 'HOLD' }, reason: `z_fav ${zFav.toFixed(2)} < ${zMin.toFixed(2)} (${mode})` };
   }
-  if (ask > askCap) {
-    return { body: { action: 'HOLD' }, reason: `fav ask ${ask} > cap ${askCap} (${mode})` };
+  if (ask > ASK_HARD_CAP) {
+    return { body: { action: 'HOLD' }, reason: `fav ask ${ask} > hard cap ${ASK_HARD_CAP} (${mode})` };
   }
 
-  // Expected value per share after fees: cost/share = ask*(1.01 + 0.07*(1-ask))
-  const costPerShare = ask * (1.01 + 0.07 * (1 - ask));
-  const evPerShare = pFav - costPerShare;
-  if (evPerShare <= 0) {
-    return { body: { action: 'HOLD' }, reason: `EV/share ${evPerShare.toFixed(4)} <= 0 (p ${pFav.toFixed(4)} vs cost ${costPerShare.toFixed(4)})` };
+  // Round-trip net-value gate — this IS the entry EV check; it replaces
+  // v1's hold-to-settlement EV test (do not re-add that test: a position is
+  // never held to settlement for scoring, so settlement EV is the wrong
+  // yardstick). Per share:
+  //   buy cost incl. fees        = a * (1.08 - 0.07*a)
+  //   sell net at bid 0.99       = 0.9794
+  //   volume earned by the cycle = (a + 0.99) dollars, worth lambda each
+  //   =>  a * (1.08 - 0.07*a) <= 0.9794 + lambda * (a + 0.99)
+  // lambda is budgeted by cash: as cash falls toward the $2.50 floor the
+  // budget term shrinks to 0 and only genuinely profitable round trips
+  // (ask <= ~0.9675) pass.
+  const lambda = cash <= LAMBDA_CASH_FLOOR ? 0
+    : Math.max(0, Math.min(pace.lambdaPace, LAMBDA_BUDGET_FRAC * (cash - LAMBDA_CASH_FLOOR) / Vrem));
+  const rtCost = ask * (1.08 - 0.07 * ask);
+  const rtValue = SELL_NET_AT_099 + lambda * (ask + REFERENCE_SELL_BID);
+  if (rtCost > rtValue) {
+    return { body: { action: 'HOLD' }, reason: `round-trip gate: cost/share ${rtCost.toFixed(4)} > value ${rtValue.toFixed(4)} (lambda ${lambda.toFixed(4)}, ${mode})` };
   }
 
   // Size: min($5, cash), rounded down to cents. Endgame cap so the BUY itself
@@ -296,7 +338,7 @@ function decide(req) {
 
   return {
     body: { action: 'BUY', outcome, maxCashUsd: size },
-    reason: `entry ${outcome}: z ${zFav.toFixed(2)} >= ${zMin.toFixed(2)}, ask ${ask} <= ${askCap}, EV/share ${evPerShare.toFixed(4)} (${mode})`,
+    reason: `entry ${outcome}: z ${zFav.toFixed(2)} >= ${zMin.toFixed(2)}, ask ${ask} <= ${ASK_HARD_CAP}, round-trip cost ${rtCost.toFixed(4)} <= value ${rtValue.toFixed(4)} (lambda ${lambda.toFixed(4)}, ${mode})`,
   };
 }
 

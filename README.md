@@ -32,14 +32,18 @@ Challenge** (qualification round). Paper trading only — no real funds.
 Design consequences:
 
 - **Holding to settlement earns ZERO volume.** Only a BUY closed by a SELL
-  counts. The exit logic therefore always prefers closing the cycle — at a
-  bounded salvage loss near expiry if necessary — over letting it settle.
+  counts, so a position must be sold before expiry for its cycle to count.
+  But closing is not worth any price: holding to settlement is itself
+  positive-EV, so v2 sells only at ladder prices (or on a priced stop-loss,
+  or for the final crossing) and never firesales to bank volume.
 - **The volume target needs ~101 closed cycles.** A max-size cycle is worth
   ~$9.9 of volume (buy $5 + sell ~$4.9), so $1,000 ≈ 101 cycles out of 288
   five-minute markets in 24 h. The strict backtested entry alone (~23
   entries/day) would yield only ~$230 of volume — nowhere near qualifying.
-  That is why the pace-tier system below is a primary mechanism, not an
-  exception.
+  Volume has to be *bought* with looser z gates and a budgeted λ (below) —
+  but it can only be bought with price discipline intact, because the
+  round-trip fees on $1,000 of volume (~$10.7–11.4) rival the entire $10
+  starting bankroll.
 - **Multiple cycles per market are allowed and count separately.** The bot
   is stateless, so after a SELL closes a cycle it may BUY again in the same
   market if the entry rules pass again (re-entry churn).
@@ -61,53 +65,114 @@ proj_avg = ((60 − τ)·A + τ·S) / 60      if τ ≤ 60
 σ_eff  = max(1.25 · σ_TWAP, 3.5)         (dollars)
 ```
 
-## Strategy
+## Strategy (v2 — round-trip pricing)
 
-**Entry (only when flat, τ ∈ [15, 60] s):**
+### Why v2
+
+v1 priced entries on **settlement EV**: it asked "is this share worth more
+than its fee-adjusted cost if held to settlement?" But the scoring counts
+only closed cycles, so no position is ever held to settlement — every entry
+is really a round trip, and round-trip fees (~2.2¢/share: ~1% + protocol fee
+on *both* legs) exceeded the spread v1's rules captured (buy 0.98–0.99, sell
+0.985). In expert-review simulation v1 stalled at ~$700–850 of volume with
+its cash bled out: at a net loss ≥ 1% per $1 of volume, a $10 bankroll
+arithmetically cannot buy $1,000 of volume. v2 prices the **round trip**
+instead, and lets a cash-budgeted λ buy volume only when it is affordable.
+
+### Entry (only when flat, τ ∈ [20, 60] s)
 
 - Favored side = YES if `proj_avg > K`, else NO.
-- Require the active tier's z threshold and ask cap (table below), and
-  positive expected value after fees **in every tier**:
-  `cost/share = ask · (1.01 + 0.07·(1 − ask))`, require `p_fav − cost/share > 0`,
-  with `p_fav` from the model, capped at 0.999. A share whose fee-adjusted
-  cost ≥ model p is never bought, however loose the tier.
+- **Round-trip net-value gate** (this is the only EV check — the v1
+  settlement-EV test is gone). A buy at ask `a` is allowed only if
+
+  ```
+  a · (1.08 − 0.07·a)  ≤  0.9794 + λ · (a + 0.99)
+  ```
+
+  The left side is the fee-included cost per share of buying at `a`
+  (1% fee + protocol fee). `0.9794` is the net proceeds per share of selling
+  at 0.99 — `0.99 · (1 − 0.01 − 0.07·(1 − 0.99)) = 0.979407` — i.e. the gate
+  prices every entry against a 0.99 exit. The right side adds a volume
+  credit: the cycle earns `(a + 0.99)` dollars of volume per share, and λ
+  is how much expected cash we may spend per $1 of it.
+- **λ (volume budget):**
+
+  ```
+  λ = min(λ_pace, 0.8 · (cash − 2.5) / V_rem),   floored at 0
+  ```
+
+  where `V_rem = 1000 − totalVolume` (no buys at all if `V_rem ≤ 0`), and
+  λ = 0 whenever cash ≤ $2.50. The budget term tightens automatically as
+  cash falls, so buy-sell churn loops cannot form. What λ buys, in maximum
+  acceptable ask:
+
+  | λ | Max ask |
+  |---|---|
+  | 0 | ≈ 0.9675 |
+  | 0.2% | ≈ 0.972 |
+  | 0.4% | ≈ 0.976 |
+  | 0.6% | ≈ 0.980 (the hard cap binds) |
+
+- **Hard cap:** never buy at ask > **0.98**, whatever λ says.
+- **z gate (pace-driven, price never loosens):** on-pace →
+  `z ≥ max(3, 150/τ)`; behind or severely behind → `z ≥ max(3, 90/τ)`;
+  no run clock → `z ≥ max(3, 90/τ)`.
+- **Tail protection:** if ask < 0.95, the z threshold **doubles**. A very
+  low ask on the model's favored side usually means the market believes
+  volatility is higher than our constant σ — the same dollar distance is
+  then less significant than the model thinks.
 - Size = `min($5, cash)`, rounded down to cents.
 - **Endgame:** a BUY must never itself push cumulative volume to ≥ $1,000 —
   the crossing must happen on the closing SELL of a cycle, after which the
   bot is terminal flat. When remaining volume `R = 1000 − totalVolume < $10`,
   the buy is capped at `0.6·R`, and skipped entirely if that cap is < $0.50.
 
-**Exit (when holding), in priority order:**
+### Exit (when holding), in priority order
 
 1. **Crossing close** — this sell's notional completes $1,000
    (`totalVolume + bid × shares ≥ 1000`) and bid ≥ **0.95** → SELL. The run
-   ends here, terminal flat.
-2. **Profitable close** — bid ≥ **0.985** → SELL.
-3. **Stop-loss** — model probability of the held side < **0.80** and
-   bid > 0.01 → SELL.
-4. **Salvage close** — near expiry, close so the cycle counts instead of
-   settling for $0 volume: τ ≤ 10 s and bid ≥ **0.93** → SELL; τ ≤ 5 s and
-   bid ≥ **0.50** → SELL. Rationale: a settled cycle adds $0 volume, while
-   closing banks ~$9+ of volume. Qualification requires the volume; cash
-   ranking only matters among qualifiers.
-5. Otherwise HOLD — only while there is still time and price room for a
-   better close.
+   ends here, terminal flat. (One-time exception to the ladder floors:
+   paying ~$0.30 extra once to lock in qualification is worth it.)
+2. **Time-laddered profit close** — the less time remains, the lower the
+   bid we accept:
 
-**Pace tiers (primary mechanism):** when the request carries a run clock,
-the bot computes the required volume per remaining market
-(`remaining volume / (remaining run seconds / 300)`) and selects a tier:
+   | τ remaining | Sell if bid ≥ |
+   |---|---|
+   | > 30 s | 0.99 |
+   | 12–30 s | 0.985 |
+   | ≤ 12 s | 0.98 (0.97 when behind pace) |
 
-| Required $/market | Tier | z threshold | Ask cap |
+   The ≤ 12 s rung *is* the salvage rule — it replaces v1's τ≤10 s / 0.93
+   and τ≤5 s / 0.50 salvage floors, which are **deleted**. There is no
+   cheaper salvage: at p ≈ 0.999, selling at 0.93 instead of holding to
+   settlement surrenders ~$0.42/share (≈ 4.3% per $1 of volume bought, ~4×
+   the sustainable average), and the 0.50 rule surrendered ≥ $1.63/share.
+   Never sell below 0.965 just to bank volume.
+3. **Stop-loss with a price condition** — held-side model p < **0.80** AND
+   bid ≥ **p − 0.08** AND bid > 0.01 → SELL. If the bid has collapsed far
+   below model value, dumping crystallizes the full loss; the bot holds
+   and re-evaluates on the next call instead.
+4. Otherwise HOLD — holding to settlement is positive-EV, and a settled
+   cycle's $0 volume is cheaper than a firesale.
+
+### Pace state
+
+Pace compares cycles still needed against opportunities still expected:
+
+```
+required cycles = V_rem / (1.97 · min($5, cash))
+expected        = (run seconds remaining / 300) · 0.37     (FILL_RATE)
+```
+
+| State | Condition | λ_pace | z gate |
 |---|---|---|---|
-| ≤ 3.00 | 1 — strict (backtested) | z ≥ 180/τ | ≤ 0.98 |
-| ≤ 4.00 | 2 | z ≥ max(3, 150/τ) | ≤ 0.985 |
-| ≤ 5.00 | 3 | z ≥ max(3, 120/τ) | ≤ 0.99 |
-| > 5.00 | 4 | z ≥ max(3, 90/τ) | ≤ 0.99 (+ re-entry churn) |
+| on-pace | expected ≥ required × 1.15 | 0.002 | max(3, 150/τ) |
+| behind | expected ≥ required × 0.80 | 0.004 | max(3, 90/τ) |
+| severely behind | otherwise | 0.006 | max(3, 90/τ) |
 
-**Default without a run clock: tier 2.** Strict-only cannot reach the volume
-target (~$230/day vs $1,000 needed), so when pace is unknown the bot accepts
-tier 2's looser thresholds rather than certainly failing to qualify. The
-risk: tier 2 admits trades the backtest never validated (see caveats).
+Behind and severely behind differ **only in λ** — falling behind buys more
+volume budget and a looser z, never a worse price. **No run clock →
+treated as behind** (λ_pace = 0.004, z ≥ max(3, 90/τ)).
 
 ## Request fields & aliases
 
@@ -137,7 +202,7 @@ Notes:
 
 ```bash
 node server.mjs            # listens on PORT (env) or 8787
-node selftest.mjs          # boots the server on an ephemeral port, runs 10 HTTP cases
+node selftest.mjs          # boots the server on an ephemeral port, runs 16 HTTP cases
 ```
 
 Example:
@@ -152,30 +217,35 @@ curl -s -X POST localhost:8787/decide -H 'Content-Type: application/json' -d '{
 
 ## Caveats
 
-**(a) Why tier 1's threshold is z ≥ 180/τ, not z ≥ 3.** The original backtest
-reported its entry rule as "z ≥ 3", but that z was measured on an
-*un-factored* σ_TWAP (without the τ/60 term). On the corrected σ implemented
-here, z is larger by a factor of 60/τ, so the backtest-equivalent
-dollar-distance rule is z ≥ 3·(60/τ) = 180/τ. Using a flat z ≥ 3 with the
-corrected σ would be a looser rule that was never backtested — at τ = 15 s
-it would admit trades at one quarter of the backtested distance threshold.
-The looser tiers approach that territory only when pace demands it.
+**(a) The z gates are pace heuristics on the corrected σ, not the
+backtested rule.** The original backtest reported its entry rule as
+"z ≥ 3", but that z was measured on an *un-factored* σ_TWAP (without the
+τ/60 term); on the corrected σ implemented here, the backtest-equivalent
+dollar-distance rule would be z ≥ 180/τ. v2 does not use 180/τ: its z gates
+(max(3, 150/τ) on-pace, max(3, 90/τ) behind, floored at 3) deliberately sit
+between the two, because the binding discipline in v2 is supposed to be the
+round-trip *price* gate, not the z distance. That is a judgment call, not a
+backtested one — if the model's σ understates true volatility (see the tail
+protection), the z gates will admit trades the backtest never validated.
 
-**(b) The backtest evidence is thin, and the loose tiers trade cash for
-volume.** The validated configuration rests on ~53 trades out of 661 settled
-markets. Breakeven win rates after fees are ≈ 98% at an ask of 0.98 and
-≈ 99% at 0.99, while the settlement rule itself is only 98.9% accurate — so
-at ask 0.99 the fee-adjusted breakeven win rate (~99%) exceeds what the
-settlement model can deliver (98.9%), and fills there are expected to *lose*
-cash on average. Tiers 3–4 go there anyway, deliberately: they trade
-expected cash for qualification volume, and the tier system only reaches
-them when the pace calculation says strict trading will not reach $1,000 at
-all. A bot that finishes with $1,000 volume and slightly less cash still
-qualifies; a cash-preserving bot at $230 volume does not. The EV > 0 check
-still applies in every tier, using the model's own (possibly overconfident)
-probability, capped at 0.999.
+**(b) The backtest evidence is thin, and λ deliberately trades expected
+cash for volume.** The validated configuration rests on ~53 trades out of
+661 settled markets. Breakeven win rates after fees are ≈ 98% at an ask of
+0.98 and ≈ 99% at 0.99, while the settlement rule itself is only 98.9%
+accurate. The round-trip gate never pays more than the 0.99-exit math
+allows (hard ask cap 0.98), but λ > 0 still accepts slightly negative
+expected cash per cycle in exchange for volume — bounded by the cash-budget
+term, which shrinks λ to 0 as cash approaches $2.50, leaving only genuinely
+profitable round trips (ask ≤ ~0.9675). The gate also prices the exit at
+0.99 exactly; if realized exit bids average lower, the constant 0.9794
+should be replaced with the realized value and every λ buys less than
+intended.
 
-**(c) The pace tiers are a heuristic.** Only tier 1 has backtest support.
-The tier boundaries, the no-clock default of tier 2, and the salvage-close
-floors (0.93 / 0.50) are judgment calls driven by the scoring rule's
-arithmetic (~101 closed cycles needed), not by backtested optimization.
+**(c) The pace machinery is a heuristic.** The pace thresholds (×1.15 /
+×0.80), the FILL_RATE constant (0.37 expected cycles per market — a
+stateless stand-in for a fill rate the bot cannot observe), the λ_pace
+values, and the no-clock "behind" default are judgment calls driven by the
+scoring rule's arithmetic (~101 closed cycles needed), not by backtested
+optimization. The review's key sensitivity: qualifying needs roughly ≥ 105
+entries/day at ask ≤ ~0.976; if the real book offers fewer, no parameter
+tuning of this strategy shape reaches $1,000.
