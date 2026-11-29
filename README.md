@@ -283,7 +283,7 @@ projected safe — because the prize is cash at the crossing, not volume.
 ## Run it
 
 ```bash
-node server.mjs            # listens on PORT (env) or 8787
+node server.mjs            # listens on PORT (env) or 8080
 node selftest.mjs          # fresh server per case, 18 HTTP checks, real schema
 ```
 

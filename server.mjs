@@ -34,7 +34,7 @@
 //    settlement-harvest of surplus setups), CRUISE (mu = 0.002), SPEND
 //    (mu budgeted on free cash above one max buy + a stop reserve).
 //
-// Run:  node server.mjs        (PORT env, default 8787)
+// Run:  node server.mjs        (PORT env, default 8080)
 
 import http from 'node:http';
 import { pathToFileURL } from 'node:url';
@@ -835,7 +835,7 @@ export function createDecideServer() {
 
 const isMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
 if (isMain) {
-  const port = Number(process.env.PORT) || 8787;
+  const port = Number(process.env.PORT) || 8080;
   createDecideServer().listen(port, () => {
     console.log(`yeno-bot v3 /decide listening on :${port}`);
   });
