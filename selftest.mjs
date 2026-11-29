@@ -1,4 +1,4 @@
-// Selftest v3.2: boots the real server on an ephemeral port and sends
+// Selftest v3.3: boots the real server on an ephemeral port and sends
 // observations in the EXACT official schema (market / account / rules /
 // reference / books with L2 [[price, size], ...] arrays) through HTTP.
 // A fresh server per case keeps the in-process memory isolated.
@@ -37,6 +37,11 @@ async function post(url, body) {
 }
 
 const T0 = 1789900000;
+
+// Fee arithmetic duplicated from server.mjs for expectation checks
+// (H1 verifies the sizing contract arithmetically as well as end to end).
+function costT(a) { return a * (1.08 - 0.07 * a); }
+function ceilCentsT(x) { return Math.ceil(x * 100) / 100; }
 
 // Observation factory in the exact sample format.
 function obs({
@@ -117,16 +122,19 @@ async function driveCycle(url, {
 // (2) Strong favorite in-window with a memory-built A: drive calls from
 // tau=55 down to tau=32.5 (same market, consistent close time) to build
 // tick coverage >= 0.8 of the elapsed window, then the tau=30 call must
-// BUY YES with maxCashUsd = 5 shares at the limit ask (<= $5).
+// BUY YES. Sizing: v3.2 issued 4.92 (5 shares at the gate limit
+// ~0.9709, ceiled); v3.3 sizes at one tick above the limit (0.9809) ->
+// ceilCents(5 * c(0.9809)) = 4.97 (execution headroom, item E).
 await withServer(async (url) => {
   const C = T0 + 300; // market close time
   for (let tau = 55; tau >= 32.5; tau -= 2.5) {
     await post(url, obs({ ts: C - tau, marketId: 'm2', tau, S: 101000, K: 100000 }));
   }
   const r = await post(url, obs({ ts: C - 30, marketId: 'm2', tau: 30, S: 101000, K: 100000 }));
-  check('2. strong favorite tau=30 with memory A -> BUY YES, 5-share size <= 5',
+  check('2. strong favorite tau=30 with memory A -> BUY YES, buffered size 4.97',
     r.status === 200 && r.json?.action === 'BUY' && r.json?.outcome === 'YES'
-      && typeof r.json?.maxCashUsd === 'number' && r.json.maxCashUsd >= 4.5 && r.json.maxCashUsd <= 5,
+      && typeof r.json?.maxCashUsd === 'number'
+      && Math.abs(r.json.maxCashUsd - 4.97) < 1e-9,
     `got ${JSON.stringify(r.json)} (${r.reason})`);
 });
 
@@ -314,19 +322,21 @@ await withServer(async (url) => {
     `got ${JSON.stringify(r.json)} (${r.reason})`);
 });
 
-// (N1) F1 sizing: ask 0.98, tau=50, strong z, bid 0.97 depth 100 -> BUY
-// via the expensive class with maxCashUsd exactly 4.96 (ceil of $4.9559;
-// floor rounding in v3 gave $4.95, which buys only 4.994 shares).
+// (N1) F1 sizing + v3.3 headroom: ask 0.98, tau=50, strong z, bid 0.97
+// depth 100 -> BUY via the expensive class. v3.2 issued exactly 4.96
+// (ceil of $4.9559 at the 0.98 limit; floor rounding in v3 gave $4.95,
+// buying only 4.994 shares). v3.3 sizes at the buffered price 0.99:
+// 5 * c(0.99) = $5.003 exceeds the cap, so maxCashUsd = $5.00 — the
+// maximum headroom the rules permit at the top ask class.
 await withServer(async (url) => {
   const r = await post(url, obs({
     ts: T0, marketId: 'n1', tau: 50, S: 101000, K: 100000,
     yesBids: [[0.97, 100]], yesAsks: [[0.98, 100]],
   }));
-  check('N1. ask 0.98 -> BUY, maxCashUsd = 4.96 (ceil sizing)',
+  check('N1. ask 0.98 -> BUY, maxCashUsd = 5.00 (buffered sizing at cap)',
     r.status === 200 && r.json?.action === 'BUY' && r.json?.outcome === 'YES'
       && typeof r.json?.maxCashUsd === 'number'
-      && r.json.maxCashUsd >= 4.9559 && r.json.maxCashUsd <= 5
-      && Math.abs(r.json.maxCashUsd - 4.96) < 1e-9,
+      && Math.abs(r.json.maxCashUsd - 5.00) < 1e-9,
     `got ${JSON.stringify(r.json)} (${r.reason})`);
 });
 
@@ -621,6 +631,119 @@ await withServer(async (url) => {
     r.status === 200 && r.json?.action === 'BUY' && r.json?.outcome === 'YES'
       && typeof r.json?.maxCashUsd === 'number'
       && Math.abs(r.json.maxCashUsd - 4.72) < 1e-9,
+    `got ${JSON.stringify(r.json)} (${r.reason})`);
+});
+
+// (H1) v3.3 execution-headroom sizing (item E). Arithmetic anchor: at a
+// gate limit of 0.95 the buffered price is 0.96 and the size is
+// ceilCents(5 * c(0.96)) = ceilCents(4.86144) = 4.87, which buys
+// 4.87 / c(0.96) = 5.0088 >= 5 shares at the buffered price. (An exact
+// 0.95 limit cannot be produced end to end — the mu=0 round-trip gate
+// bottoms at ~0.9563, and an affordability-set 0.95 limit would cap
+// maxCashUsd at $4.8141, below the buffered size — so the end-to-end
+// half verifies the identical property on a real entry: the gate limit
+// is parsed from the decision reason and the issued size must equal
+// the buffered formula and buy >= 5 shares one tick above the limit.)
+await withServer(async (url) => {
+  const arithOk = Math.abs(ceilCentsT(5 * costT(0.96)) - 4.87) < 1e-9
+    && (4.87 / costT(0.96)) >= 5;
+  const r = await post(url, obs({ ts: T0, marketId: 'h1', tau: 30 }));
+  const m = /limit ([\d.]+)/.exec(r.reason);
+  const limit = m ? Number(m[1]) : NaN;
+  const buffered = Math.min(limit + 0.01, 0.99);
+  const expected = Math.min(ceilCentsT(5 * costT(buffered)), 5);
+  const e2eOk = r.status === 200 && r.json?.action === 'BUY'
+    && Number.isFinite(limit)
+    && Math.abs(r.json.maxCashUsd - expected) < 1e-9
+    && Math.abs(r.json.maxCashUsd - 4.97) < 1e-9
+    && (r.json.maxCashUsd / costT(buffered)) >= 5;
+  check('H1. headroom sizing: size buys >= 5 shares one tick above the limit',
+    arithOk && e2eOk,
+    `arith(0.95 limit -> 4.87, ${(4.87 / costT(0.96)).toFixed(4)} shares at 0.96); got ${JSON.stringify(r.json)} (${r.reason})`);
+});
+
+// (C2) v3.3 high-water mark (audit-v32 finding 1): replay the audit's
+// oscillation probe — completedCycles oscillates 0->1->0->1 twelve
+// times at volume 950 (one NET completion). v3.2 followed the baseline
+// down and recorded 12 phantom events, satisfying BANK's >= 12-cycle
+// evidence test. The high-water baseline must record exactly 1 event:
+// the z-fail probe at elapsed 8000 s reports SPEND, never BANK.
+await withServer(async (url) => {
+  await post(url, obs({ ts: T0, marketId: 'c2start' })); // pristine anchor
+  for (let i = 0; i < 12; i += 1) {
+    await post(url, obs({ ts: T0 + 100 + i * 20, marketId: 'c2osc', cycles: 1, volume: 950 }));
+    await post(url, obs({ ts: T0 + 110 + i * 20, marketId: 'c2osc', cycles: 0, volume: 950 }));
+  }
+  const r = await post(url, obs({
+    ts: T0 + 8000, marketId: 'c2probe', tau: 30, S: 100070, K: 100000,
+    cash: 10, volume: 500, cycles: 1,
+  }));
+  check('C2. completedCycles oscillation -> 1 net event, pace not BANK (high-water mark)',
+    r.status === 200 && r.json?.action === 'HOLD'
+      && /SPEND/.test(r.reason) && !/BANK/.test(r.reason),
+    `got ${JSON.stringify(r.json)} (${r.reason})`);
+});
+
+// (C3) v3.3 delta integrity: a genuine jump in completedCycles records
+// exactly that many events. After 9 driven cycles, a single call
+// jumping the account 9 -> 12 (+3) must bring memory to exactly 12:
+// the probe reaches BANK (needs >= 12). The +2 variant (9 -> 11) must
+// NOT reach BANK (probe reports CRUISE) — together they pin the
+// recorded count to the true delta at the evidence threshold.
+await withServer(async (url) => {
+  await post(url, obs({ ts: T0, marketId: 'c3start' })); // pristine anchor
+  for (let i = 0; i < 9; i += 1) {
+    await driveCycle(url, {
+      ts: T0 + 100 + i * 100, marketId: `c3d${i}`,
+      cyclesBefore: i, volumeBefore: i * 9.8,
+    });
+  }
+  await post(url, obs({ ts: T0 + 1200, marketId: 'c3jump', cycles: 12, volume: 500 }));
+  const r = await post(url, obs({
+    ts: T0 + 8200, marketId: 'c3probe', tau: 30, S: 100070, K: 100000,
+    cash: 10, volume: 500, cycles: 12,
+  }));
+  check('C3a. genuine +3 jump in completedCycles -> 12 events, BANK reachable',
+    r.status === 200 && r.json?.action === 'HOLD' && /BANK/.test(r.reason),
+    `got ${JSON.stringify(r.json)} (${r.reason})`);
+});
+await withServer(async (url) => {
+  await post(url, obs({ ts: T0, marketId: 'c3start' })); // pristine anchor
+  for (let i = 0; i < 9; i += 1) {
+    await driveCycle(url, {
+      ts: T0 + 100 + i * 100, marketId: `c3d${i}`,
+      cyclesBefore: i, volumeBefore: i * 9.8,
+    });
+  }
+  await post(url, obs({ ts: T0 + 1200, marketId: 'c3jump', cycles: 11, volume: 500 }));
+  const r = await post(url, obs({
+    ts: T0 + 8200, marketId: 'c3probe', tau: 30, S: 100070, K: 100000,
+    cash: 10, volume: 500, cycles: 11,
+  }));
+  check('C3b. +2 jump -> 11 events, BANK still locked (delta recorded exactly)',
+    r.status === 200 && r.json?.action === 'HOLD'
+      && /CRUISE/.test(r.reason) && !/BANK/.test(r.reason),
+    `got ${JSON.stringify(r.json)} (${r.reason})`);
+});
+
+// (R1) Recovery fireability (item 3 diagnosis): the recovery branch was
+// traced end to end after sim2 showed it never firing — no defect; the
+// sim's sub-$4.91 cash readings were intra-position snapshots (the
+// entry path is not consulted while a position is open) and flat cash
+// never approached the trigger. Proof it fires when reached: flat cash
+// $4.80 (< $4.91 trigger, >= $2.50 floor), ask 0.93 with depth, strong
+// z (38.7 vs the tail-doubled strict gate 6 at tau=50), round-trip
+// gate passing at mu=0 (limit ~0.947 vs b_exp 0.99) -> recovery BUY,
+// sized 4.80 (cash binds under the buffered formula).
+await withServer(async (url) => {
+  const r = await post(url, obs({
+    ts: T0, marketId: 'r1', tau: 50, cash: 4.80,
+    yesBids: [[0.92, 100]], yesAsks: [[0.93, 100]],
+  }));
+  check('R1. recovery fires: cash 4.80, ask 0.93, strong z -> BUY (recovery)',
+    r.status === 200 && r.json?.action === 'BUY' && /recovery/.test(r.reason)
+      && typeof r.json?.maxCashUsd === 'number'
+      && Math.abs(r.json.maxCashUsd - 4.80) < 1e-9,
     `got ${JSON.stringify(r.json)} (${r.reason})`);
 });
 

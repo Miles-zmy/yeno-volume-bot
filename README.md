@@ -1,4 +1,4 @@
-# YeNo Volume Bot v3.2 — POST /decide
+# YeNo Volume Bot v3.3 — POST /decide
 
 Zero-dependency Node.js endpoint for the builderr.ai **YeNo Volume Bot
 Challenge** (qualification round). Paper trading only — no real funds.
@@ -29,6 +29,18 @@ requires a full-depth sale (B); pace cycle events are sourced from
 which also fires on settlement (C); and `books.minOrderSize` is
 honored — sizing, affordability, depth gates and the expensive-class
 budget all scale with the favored book's share count (D).
+
+v3.3 is the final pass from the v3.2 regression audit
+(`../audit-v32.md`, two minors) and the realistic-maker simulation
+(`../sim2/report.md`): buy sizing now carries **one tick of execution
+headroom** (E — the sim's largest single volume leak: 83% of issued
+BUYs rejected at execution for falling below the minimum size after a
+requote); the FIX C cycle-delta baseline is a **high-water mark** with
+a per-call recording cap (F); and recovery mode was traced end to end
+after the sim showed it never firing — **no defect found** (see
+Recovery mode). A parameter sweep (z-gate numerator, μ cap,
+expensive-class reserve) found no set beating the current one on
+qualification, so **all strategy parameters are unchanged**.
 
 ## The real schema (the only one that matters)
 
@@ -123,17 +135,32 @@ Cost of exactly 5 shares (the books' `minOrderSize`), fees included:
 | 5 shares | $4.5765 | $4.8141 | $4.9087 | $4.9559 |
 
 Any BUY requesting fewer shares than the book's `minOrderSize` is
-rejected by the evaluator, so sizing is **share-based**: always exactly
-`shareCount` shares, via `maxCashUsd = shareCount · c(a_limit)` rounded
-**up** to cents (F1), capped at `min(cash, maximumBuyCashUsd, $5)`,
-where `a_limit` is the largest ask passing all gates. v3 rounded
-*down*, which bought fewer than 5 shares whenever `5 · c(a_limit)` had
-a fractional cent — at the 0.98 cap, $4.9559 → $4.95 buys 4.994 shares
-and the BUY is rejected, so the entire 0.98 ask class was dead. Ceiling
-guarantees ≥ `shareCount` shares at any execution ask ≤ `a_limit`; at
-5 shares and `a_limit ≤ 0.98`, the ceiled amount is at most $4.96,
-never above the $5 cap. Below ≈ $4.91–4.96 of cash, 5 shares at
-0.97–0.98 asks are simply unaffordable — see Recovery mode.
+rejected by the evaluator, so sizing is **share-based with one tick of
+execution headroom** (F1 + v3.3 item E):
+`maxCashUsd = shareCount · c(min(a_limit + 0.01, 0.99))` rounded **up**
+to cents, capped at `min(cash, maximumBuyCashUsd, $5)`, where
+`a_limit` is the largest ask passing all gates (affordability is still
+judged at `a_limit` itself — the buffer is execution headroom, not a
+strategy limit change). The buffer exists because entries fire
+precisely when the quote is stale-low: v3.2 sized for exactly
+`shareCount` shares at `a_limit`, leaving ≤ $0.01 of headroom after
+F1's ceiling, and in the realistic-maker simulation **83% of issued
+BUYs were rejected at execution** — any upward requote inside the
+250 ms execution latency dropped the fill below the book minimum. The
+buffered amount buys ≥ `shareCount` shares at any execution ask
+≤ `a_limit + 0.01`. At `a_limit = 0.98` the buffered price is 0.99 and
+`5 · c(0.99) = $5.003` exceeds the cap, so `maxCashUsd` is $5.00 when
+cash allows — the maximum headroom the rules permit. Fills below the
+buffer buy slightly more than `shareCount` shares (exits use the
+actual position shares, so this is safe); fills inside the 1-tick
+requote band pay up to ~1 tick over the gate price — the deliberate
+cost of not losing the cycle to a sub-minimum rejection. (History: v3
+rounded *down*, which bought fewer than 5 shares whenever
+`5 · c(a_limit)` had a fractional cent — at the 0.98 cap, $4.9559 →
+$4.95 buys 4.994 shares and the BUY is rejected, so the entire 0.98
+ask class was dead; F1's ceiling fixed the static case, the v3.3
+buffer covers the requote case.) Below ≈ $4.91–4.96 of cash, 5 shares
+at 0.97–0.98 asks are simply unaffordable — see Recovery mode.
 
 **`minOrderSize` (D, v3.2).** v3.1 parsed the field but hardcoded 5
 everywhere. Now `shareCount` = the *favored* book's `minOrderSize` when
@@ -213,6 +240,21 @@ keeps, keyed by `market.id`:
   reads as no completions — conservative). Events are retained for the
   whole run. Our own SELL decisions arm a 2 s re-entry cooldown per
   market.
+- **High-water baseline (F, v3.3)** — the delta baseline only ever
+  rises: an increase over the highest `completedCycles` seen records
+  that many events (capped at 512 per call); a value at or below the
+  baseline records nothing and leaves the baseline unchanged. v3.2
+  followed the baseline down as well as up, so a non-monotone snapshot
+  (a duplicated/replayed row, or an interleaved adjacent-market row
+  with a stale account state) counted the same completion twice when
+  the value recovered — audit-v32's probe satisfied BANK's ≥ 12-cycle
+  evidence test with twelve 0→1→0→1 oscillations over **one** net
+  completion, the phantom-surplus direction item C exists to kill. The
+  512 cap closes the one place an input field directly controlled a
+  loop bound. The single legitimate reset is a new run: when the F6
+  run clock (re-)anchors on a pristine call, the baseline restarts
+  from that call's account value, so the new run's completions are not
+  swallowed by the old run's high-water mark.
 
 Memory is an optimization, never a correctness dependency: every rule
 below has a defined conservative behavior on empty memory.
@@ -277,8 +319,9 @@ All gates must pass:
    one tick (0.01) below the entry ask (floored at 0.90). This is the
    house bot's immediate-exit requirement expressed against the entry
    price; see the interpretation note in Caveats.
-4. **Sizing** — exactly `shareCount` shares, ceiled to cents (F1,
-   above). If `shareCount` shares at the current ask exceed
+4. **Sizing** — `shareCount` shares with one tick of execution
+   headroom, ceiled to cents (F1 + v3.3 buffer, above). If
+   `shareCount` shares at the current ask exceed
    `min(cash, maximumBuyCashUsd)`, the trade is skipped (or routed to
    Recovery when cash < $4.91).
 5. **Per-market discipline** — ≤ 3 completed cycles in this market
@@ -411,12 +454,34 @@ The trigger is the cost of 5 shares at 0.97 (F8) — v3 used $4.96 (the
 normal 0.97 cycle was still affordable. If cash ≥ $2.50, a recovery
 entry is a **normal cycle**: the strict z gate `max(3, 150/τ)`
 (tail-doubled), the round-trip gate at μ = 0, exactly `shareCount`
-shares affordable at the *current* ask, the usual depth gates, F1 sizing — and
-it exits through the normal ladder and stops. (v3 marked rebuilds as
-harvest and held them to settlement: a sequence of all-or-nothing
-settlement bets on a bankroll that could least afford them.) Below
-~$4.58 even 0.90 asks are unaffordable for 5 shares, and below $2.50 the
-bot holds — no trade can help and fees only bleed what is left.
+shares affordable at the *current* ask, the usual depth gates, buffered
+sizing (F1 + v3.3) — and it exits through the normal ladder and stops.
+(v3 marked rebuilds as harvest and held them to settlement: a sequence
+of all-or-nothing settlement bets on a bankroll that could least
+afford them.) Below ~$4.58 even 0.90 asks are unaffordable for 5
+shares, and below $2.50 the bot holds — no trade can help and fees
+only bleed what is left.
+
+**Why recovery never fired in sim2 — traced, no defect (v3.3).** In
+the realistic-maker simulation the median path's minimum cash dipped
+to $4.89 — below the $4.91 trigger — yet recovery produced no trades
+across all 80 current-parameter paths. Every gate a recovery entry
+must pass was traced (trigger arithmetic, the $2.50 floor,
+affordability at `shareCount`, the strict z gate, the μ = 0 round-trip
+gate, both depth gates, plus the generic zone / per-market-cap /
+cooldown checks): no impossible conjunction, no wrong variable, no
+stale value. The explanation is in the cash readings themselves:
+`cashUsd` is reported *after* the buy leg is spent, so a $4.96 buy
+from a ~$9.85 balance reads ≈ $4.89 while the position is open — and
+on those calls the entry path is never consulted at all (the exit
+path runs). Flat cash never approached the trigger (median end cash
+$9.75/$9.82 per regime; median realized P&L ≈ −$0.28 per path, against
+the −$5.09 of losses a flat reading below $4.91 would require). The
+gate that "blocked" the sim's dips was the position-open state
+itself, correctly. Selftest R1 proves the branch fires when it is
+actually reached flat: cash $4.80, ask 0.93 with depth, z = 38.65
+against the tail-doubled strict gate of 6 at τ = 50, round-trip limit
+≈ 0.947 at μ = 0 → recovery BUY.
 
 ## House-bot benchmark (the bar)
 
@@ -436,7 +501,7 @@ projected safe — because the prize is cash at the crossing, not volume.
 
 ```bash
 node server.mjs            # listens on PORT (env) or 8080
-node selftest.mjs          # fresh server per case, 34 HTTP checks, real schema
+node selftest.mjs          # fresh server per case, 39 HTTP checks, real schema
 ```
 
 Example (real schema):
@@ -457,6 +522,23 @@ curl -s -X POST localhost:8080/decide -H 'Content-Type: application/json' -d '{
 
 ## Caveats (honest)
 
+- **Parameter sweep verdict (sim2, v3.3).** Against a maker whose
+  quotes are the bot's own model computed from a lagged (3–10 s),
+  noised feed, a one-factor sweep of the z-gate numerator (120 / 150 /
+  180), the μ cap (0.004 / 0.006 / 0.009) and the expensive-class
+  reserve ($0.40 / $0.70) produced **zero qualifiers in every cell** —
+  no set beats the current one on qualification, so the current
+  parameters stand. z = 120 was directional only (+28% median volume
+  and cycles, slightly worse end cash, best path still an order of
+  magnitude short of $1,000) and is not adopted; z = 180 strangles
+  volume; μ cap 0.004 binds and hurts, while 0.009 and the $0.40
+  reserve are bit-identical to current — neither constraint binds at
+  the operating point (SPEND μ is set by the free-cash formula,
+  ≈ 0.0043 at run start, and expensive entries are rationed by their
+  price/z conditions, not the count budget). In that maker world the
+  strategy is opportunity- and execution-limited, not
+  parameter-limited; the real book's deviation supply is richer (see
+  the house-bot benchmark), so the sim's 0% is not a forecast.
 - **Settlement payout is assumed fee-free.** The contract documents fees
   on *fills*. Since F8, no strategy element prices a settlement payout
   (harvest and the settlement-EV margins are gone); the assumption now

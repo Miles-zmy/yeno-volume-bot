@@ -1,4 +1,4 @@
-// YeNo Volume Bot v3.2 — POST /decide endpoint
+// YeNo Volume Bot v3.3 — POST /decide endpoint
 // Zero-dependency Node.js (node:http only).
 //
 // Competition: builderr.ai YeNo qualification round (paper trading).
@@ -67,6 +67,33 @@
 //    minOrderSize when it is > 5, else 5. Sizing, affordability, depth
 //    gates and the expensive-class count budget all scale with it
 //    (v3.1 parsed the field but hardcoded 5 everywhere).
+//
+// v3.3 is the final pass from the v3.2 regression audit (audit-v32.md)
+// and the realistic-maker simulation (sim2/report.md):
+//  E Execution-headroom sizing: maxCashUsd now buys >= shareCount
+//    shares at one tick ABOVE the gate limit. v3.2 sized for exactly
+//    shareCount at the limit (<= $0.01 of headroom after F1's ceil),
+//    and entries fire precisely when the quote is stale-low — sim2
+//    measured 83% of issued BUYs rejected at execution after an upward
+//    requote inside the execution latency dropped the fill below the
+//    book minimum. At aLimit 0.98 the buffered cost (5 * c(0.99) =
+//    $5.003) exceeds the cap, so the size is min(cash, $5) — the
+//    maximum headroom the rules permit.
+//  F FIX C hardening (audit-v32 findings 1-2): the completedCycles
+//    baseline is a high-water mark — a non-monotone snapshot (a
+//    duplicated or stale account row) can no longer double-count a
+//    completion — events recorded from a single call are capped at
+//    512, and a run-clock (re-)anchor resets the baseline to the new
+//    run's account value so its completions are not swallowed.
+//  Recovery mode was traced end to end after sim2 showed it never
+//    firing: no defect. The sim's sub-trigger cash readings were taken
+//    while a position was open (the entry path is not consulted on
+//    those calls) and flat cash never approached the $4.91 trigger;
+//    selftest R1 proves the branch fires when reached.
+//  Parameters unchanged: the sim2 sweep (z-gate numerator, mu cap,
+//    expensive-class reserve) found no set beating the current one on
+//    qualification (z120 was directional only, with worse end cash;
+//    the mu cap and the reserve never bind at the operating point).
 //
 // Run:  node server.mjs        (PORT env, default 8080)
 
@@ -155,6 +182,7 @@ const RECOVERY_TRIGGER_CASH = 4.91; // cost of 5 shares @ 0.97 incl. fees
 const RECOVERY_MIN_CASH = 2.50;
 
 // Memory bounds
+const MAX_CYCLE_EVENTS_PER_CALL = 512; // v3.3: cap FIX C delta recording per call (audit-v32 finding 2)
 const TICK_RETENTION_SEC = 900;    // per-market tick buffer horizon
 const MARKET_RETENTION_SEC = 3600; // prune market state idle longer than this
 const EVENT_RETENTION_SEC = 26 * 3600; // cycle events: cover the whole run
@@ -232,13 +260,27 @@ function maxGateAsk(bExp, mu) {
   return largestTrue((a) => buyCostPerShare(a) <= r + mu * (a + bExp));
 }
 
-// F1 sizing: maxCashUsd for exactly `shares` shares at the limit ask,
-// ceiled to cents (so the amount buys >= `shares` shares at any execution
-// ask <= aLimit), capped at min(cash, rules max, $5). At 5 shares and
-// aLimit <= 0.98 the cost is <= $4.9559, so the ceiled amount is <= $4.96.
+// F1 sizing + v3.3 execution headroom: maxCashUsd for `shares` shares at
+// one tick ABOVE the limit ask (buffered price min(aLimit + 0.01, 0.99)),
+// ceiled to cents, capped at min(cash, rules max, $5). v3.2 sized for
+// exactly `shares` at aLimit itself, leaving <= $0.01 of headroom after
+// F1's ceil — and entries fire precisely when the quote is stale-low, so
+// any upward requote inside the 250 ms execution latency dropped the
+// fill below the book minimum and the evaluator rejected the BUY (sim2:
+// 83% of issued BUYs rejected). The buffered amount buys >= `shares`
+// shares at any execution ask <= aLimit + 0.01. At aLimit = 0.98 the
+// buffered price is 0.99 and 5 * c(0.99) = $5.003 exceeds the cap, so
+// maxCashUsd becomes min(cash, $5) — the maximum headroom the rules
+// permit. Fills below the buffer buy slightly more than `shares` shares
+// (exits use the actual position shares, so this is safe); fills inside
+// the 1-tick requote band pay up to ~1 tick over the gate price — the
+// deliberate cost of not losing the cycle to a sub-minimum rejection.
+// Affordability is still judged at aLimit itself (maxAffordableAsk),
+// unchanged: the buffer is execution headroom, not a strategy limit.
 function sizeMaxCash(aLimit, obs, shares) {
+  const bufferedPrice = Math.min(aLimit + 0.01, 0.99);
   return Math.min(
-    ceilCents(shares * buyCostPerShare(aLimit)),
+    ceilCents(shares * buyCostPerShare(bufferedPrice)),
     obs.cash,
     obs.maxBuy,
     DEFAULT_MAX_BUY_USD,
@@ -368,15 +410,38 @@ function recordObservation(mem, obs) {
   // toward phantom surplus (the F2 failure entering via the event
   // source). If the field is absent/non-numeric on a call, record
   // nothing for that call — a missing field is no evidence, which keeps
-  // the pace estimate conservative. The baseline tracks the last seen
-  // value whenever the field is present, so a delta is counted exactly
-  // once even across interleaved calls.
+  // the pace estimate conservative.
+  //
+  // v3.3 hardening (audit-v32 findings 1-2): the baseline is a
+  // HIGH-WATER MARK. v3.2 followed the baseline down as well as up, so
+  // a non-monotone snapshot (a duplicated/replayed row, or an
+  // interleaved adjacent-market row carrying a stale account state)
+  // re-counted the same completion when the value recovered — the
+  // phantom-surplus direction FIX C exists to kill, re-entering through
+  // the event source (probe: twelve 0->1->0->1 oscillations satisfied
+  // BANK's >= 12-cycle evidence test with 1 net completion). Now only
+  // an increase over the highest value seen records events, so recorded
+  // events can never exceed the account's lifetime completions under
+  // any input sequence; lower values are ignored and the baseline is
+  // left unchanged. The one legitimate reset — a new run in the same
+  // process — is handled where the F6 clock (re-)anchors (see the HTTP
+  // handler), which restarts the baseline from the new run's account.
+  // Events recorded from a single call are capped at
+  // MAX_CYCLE_EVENTS_PER_CALL: the delta was the one place an input
+  // field directly controlled a loop bound.
   if (obs.completedCyclesPresent) {
-    if (mem.lastAccountCycles !== null) {
-      const delta = obs.completedCycles - mem.lastAccountCycles;
+    if (mem.lastAccountCycles === null) {
+      mem.lastAccountCycles = obs.completedCycles;
+    } else if (obs.completedCycles > mem.lastAccountCycles) {
+      const delta = Math.min(
+        obs.completedCycles - mem.lastAccountCycles,
+        MAX_CYCLE_EVENTS_PER_CALL,
+      );
       for (let i = 0; i < delta; i += 1) mem.cycleEvents.push(obs.timestamp);
+      mem.lastAccountCycles = obs.completedCycles;
     }
-    mem.lastAccountCycles = obs.completedCycles;
+    // value <= baseline: replay / stale snapshot — record nothing and
+    // keep the high-water baseline.
   }
 
   // Tick buffer (keep sorted; calls are normally chronological).
@@ -1031,9 +1096,19 @@ export function createDecideServer() {
         && obs.completedCycles === 0
         && obs.position === null;
       if (pristine) {
-        if (mem.firstSeenTs === null) mem.firstSeenTs = obs.timestamp;
-        else if (mem.cycleEvents.length === 0 && obs.timestamp > mem.firstSeenTs + 300) {
+        // v3.3: a clock (re-)anchor means a NEW run in this process, so
+        // the FIX C high-water baseline restarts from this call's
+        // account value (a pristine account reports 0) — otherwise the
+        // old run's high-water mark would swallow the new run's early
+        // completions. With the field absent there is no baseline yet;
+        // the next present-field call sets it without recording.
+        const anchorBaseline = obs.completedCyclesPresent ? obs.completedCycles : null;
+        if (mem.firstSeenTs === null) {
           mem.firstSeenTs = obs.timestamp;
+          mem.lastAccountCycles = anchorBaseline;
+        } else if (mem.cycleEvents.length === 0 && obs.timestamp > mem.firstSeenTs + 300) {
+          mem.firstSeenTs = obs.timestamp;
+          mem.lastAccountCycles = anchorBaseline;
         }
       }
 
@@ -1060,6 +1135,6 @@ const isMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv
 if (isMain) {
   const port = Number(process.env.PORT) || 8080;
   createDecideServer().listen(port, () => {
-    console.log(`yeno-bot v3.2 /decide listening on :${port}`);
+    console.log(`yeno-bot v3.3 /decide listening on :${port}`);
   });
 }
