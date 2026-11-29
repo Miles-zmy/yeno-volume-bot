@@ -1,4 +1,4 @@
-// YeNo Volume Bot v3.1 — POST /decide endpoint
+// YeNo Volume Bot v3.2 — POST /decide endpoint
 // Zero-dependency Node.js (node:http only).
 //
 // Competition: builderr.ai YeNo qualification round (paper trading).
@@ -48,6 +48,26 @@
 //     v3 skipped the most common ask class all run.
 //  F10 market_id comparisons are String()-coerced on both sides.
 //
+// v3.2 is the fix pass from the final audit of v3.1 (audit-v31-final.md):
+//  A Expensive class banned in BANK — the count budget was mode-blind,
+//    so in BANK (mu = 0, "never pay for volume") the bot still paid
+//    $0.0588 per 0.98 -> 0.99 cycle, spending the exact quantity the
+//    ranking is scored on (settled cash at the crossing).
+//  B Crossing close: the demanded bid is now min(run-remaining schedule,
+//    market-tau schedule: 0.98 / 0.95 / 0.90 at tau <= 12 / 5 / 2), and
+//    completion may be claimed only on a FULL-depth sale — a partial
+//    fill does not close the cycle and credits $0 volume. v3.1 stepped
+//    down only on run time, so a crossing-completing sale at tau = 8
+//    was refused and the position settled for $0.
+//  C Pace cycle events are sourced from account.completedCycles deltas.
+//    Position disappearance no longer records global pace events: a
+//    position also disappears when its market SETTLES (a $0-volume
+//    non-event), which inflated the pace rate toward phantom surplus.
+//  D books.minOrderSize honored: shareCount = the favored book's
+//    minOrderSize when it is > 5, else 5. Sizing, affordability, depth
+//    gates and the expensive-class count budget all scale with it
+//    (v3.1 parsed the field but hardcoded 5 everywhere).
+//
 // Run:  node server.mjs        (PORT env, default 8080)
 
 import http from 'node:http';
@@ -89,6 +109,7 @@ const MU_SPEND_CAP = 0.006;
 const FREE_CASH_FLOOR = 4.96;      // one max buy (5 shares @ 0.98 incl. fees)
 const STOP_RESERVE = 0.70;         // ~ two stop-outs of headroom
 const CYCLE_VOLUME_REF = 9.8;      // ~ buy+sell gross of one 5-share cycle
+const PER_SHARE_CYCLE_VOLUME = CYCLE_VOLUME_REF / MIN_SHARES; // 1.96 (FIX D scaling)
 const BANK_RHO_LARGE = 1.35;       // cyclesNeeded >= 20
 const BANK_RHO_MID = 1.6;          // cyclesNeeded < 20
 const BANK_RHO_SMALL = 2.0;        // cyclesNeeded <= 5
@@ -114,6 +135,16 @@ const CROSSING_FINAL_BID = 0.50;
 const ENTRY_DEADLINE_BLOCK_SEC = 600; // F7: no new entries in the last 600 s
 const LADDER_TAU_HIGH = 30;
 const LADDER_TAU_LOW = 12;
+
+// FIX B (v3.2): market-tau relief tiers for the crossing close — when a
+// sale completes the crossing, the demanded bid also steps down as the
+// MARKET runs out of time, not only as the run does.
+const CROSSING_TAU_12_SEC = 12;
+const CROSSING_TAU_12_BID = 0.98;
+const CROSSING_TAU_5_SEC = 5;
+const CROSSING_TAU_5_BID = 0.95;
+const CROSSING_TAU_2_SEC = 2;
+const CROSSING_TAU_2_BID = 0.90;
 
 // Stop-loss (F5 hard-stop survival floor)
 const HARD_STOP_ABS_FLOOR = 0.30;  // sell a collapsed position at >= 0.30
@@ -186,11 +217,11 @@ function largestTrue(pred) {
   return lo;
 }
 
-// Largest ask whose fee-inclusive cost of exactly MIN_SHARES shares fits a
+// Largest ask whose fee-inclusive cost of exactly `shares` shares fits a
 // cash cap (the evaluator converts maxCashUsd to shares at this same cost).
-function maxAffordableAsk(cashCap) {
+function maxAffordableAsk(cashCap, shares) {
   if (!(cashCap > 0)) return 0;
-  return largestTrue((a) => MIN_SHARES * buyCostPerShare(a) <= cashCap);
+  return largestTrue((a) => shares * buyCostPerShare(a) <= cashCap);
 }
 
 // Largest ask passing the round-trip gate against expected exit bid bExp
@@ -201,13 +232,13 @@ function maxGateAsk(bExp, mu) {
   return largestTrue((a) => buyCostPerShare(a) <= r + mu * (a + bExp));
 }
 
-// F1 sizing: maxCashUsd for exactly MIN_SHARES shares at the limit ask,
-// ceiled to cents (so the amount buys >= 5 shares at any execution ask
-// <= aLimit), capped at min(cash, rules max, $5). aLimit <= 0.98 implies
-// 5-share cost <= $4.9559, so the ceiled amount is <= $4.96 < $5.
-function sizeMaxCash(aLimit, obs) {
+// F1 sizing: maxCashUsd for exactly `shares` shares at the limit ask,
+// ceiled to cents (so the amount buys >= `shares` shares at any execution
+// ask <= aLimit), capped at min(cash, rules max, $5). At 5 shares and
+// aLimit <= 0.98 the cost is <= $4.9559, so the ceiled amount is <= $4.96.
+function sizeMaxCash(aLimit, obs, shares) {
   return Math.min(
-    ceilCents(MIN_SHARES * buyCostPerShare(aLimit)),
+    ceilCents(shares * buyCostPerShare(aLimit)),
     obs.cash,
     obs.maxBuy,
     DEFAULT_MAX_BUY_USD,
@@ -299,7 +330,8 @@ function createMemory() {
   return {
     firstSeenTs: null, // run-clock anchor (F6: pristine-account calls only)
     markets: new Map(), // marketId -> market state
-    cycleEvents: [], // timestamps of observed completed cycles (all markets)
+    cycleEvents: [], // timestamps of completed cycles (all markets; FIX C: account-sourced)
+    lastAccountCycles: null, // FIX C: baseline for account.completedCycles deltas
     expensiveUsed: 0, // F9: expensive-class entries issued this run
   };
 }
@@ -319,12 +351,33 @@ function marketState(mem, marketId) {
   return st;
 }
 
-// Record the tick, detect a completed cycle in this market (position went
-// open -> null between calls), and prune stale state. Called only for calls
-// whose reference passed the validity gate.
+// Record the tick, source global pace cycle events from the account
+// (FIX C), detect a completed cycle in this market (position went
+// open -> null between calls; per-market cap bookkeeping only), and
+// prune stale state. Called only for calls whose reference passed the
+// validity gate.
 function recordObservation(mem, obs) {
   const st = marketState(mem, obs.marketId);
   st.lastSeen = obs.timestamp;
+
+  // FIX C: global pace cycle events come from the ACCOUNT's
+  // completedCycles deltas — the evaluator's own count of closed cycles.
+  // Position disappearance must NOT source them: a position also
+  // disappears when its market settles or is redeemed, and a settled
+  // cycle credits $0 volume, so counting it inflated the pace rate
+  // toward phantom surplus (the F2 failure entering via the event
+  // source). If the field is absent/non-numeric on a call, record
+  // nothing for that call — a missing field is no evidence, which keeps
+  // the pace estimate conservative. The baseline tracks the last seen
+  // value whenever the field is present, so a delta is counted exactly
+  // once even across interleaved calls.
+  if (obs.completedCyclesPresent) {
+    if (mem.lastAccountCycles !== null) {
+      const delta = obs.completedCycles - mem.lastAccountCycles;
+      for (let i = 0; i < delta; i += 1) mem.cycleEvents.push(obs.timestamp);
+    }
+    mem.lastAccountCycles = obs.completedCycles;
+  }
 
   // Tick buffer (keep sorted; calls are normally chronological).
   const ticks = st.ticks;
@@ -337,13 +390,14 @@ function recordObservation(mem, obs) {
   const cutoff = obs.timestamp - TICK_RETENTION_SEC;
   while (ticks.length && ticks[0].t < cutoff) ticks.shift();
 
-  // Cycle detection for this market (F10: String()-coerced id comparison).
+  // Per-market cycle detection (F10: String()-coerced id comparison).
+  // This drives ONLY the per-market cycle cap (conservative either way);
+  // global pace events are account-sourced above (FIX C).
   const currPos = (obs.position && String(obs.position.market_id) === obs.marketId)
     ? obs.position
     : null;
   if (st.lastPos && !currPos) {
     st.cycles += 1;
-    mem.cycleEvents.push(obs.timestamp);
   }
   st.lastPos = currPos
     ? { market_id: currPos.market_id, outcome: currPos.outcome, shares: currPos.shares }
@@ -453,7 +507,8 @@ function modelProbability(obs, win) {
 //
 // State: V_done (account.eligibleVolumeUsd), cycles done/needed, and the
 // memory run clock. The completion rate (F2) is estimated from memory
-// cycle events ONLY, as min(lifetime rate, last-3h rate) — v3's fallback
+// cycle events ONLY (sourced from account.completedCycles deltas, FIX C),
+// as min(lifetime rate, last-3h rate) — v3's fallback
 // (last hour empty -> lifetime average of the ACCOUNT's completedCycles)
 // let a drought read as a surplus. rho = (rate * remaining) / cyclesNeeded
 // selects the mode; mu is the single volume shadow price for entries:
@@ -570,6 +625,7 @@ function normalizeRequest(body) {
     cash: account.cashUsd,
     volume: account.eligibleVolumeUsd,
     completedCycles: isNum(account.completedCycles) ? account.completedCycles : 0,
+    completedCyclesPresent: isNum(account.completedCycles), // FIX C: delta sourcing needs presence
     position,
     maxBuy: isNum(rules.maximumBuyCashUsd) ? rules.maximumBuyCashUsd : DEFAULT_MAX_BUY_USD,
     targetVolume: isNum(rules.targetVolumeUsd) ? rules.targetVolumeUsd : DEFAULT_TARGET_VOLUME,
@@ -600,7 +656,8 @@ function referenceValid(obs) {
 
 // ---------------------------------------------------------------------------
 // Exit logic, priority order:
-//   1. crossing close (demanded bid steps down near the deadline, F7)
+//   1. crossing close (demanded bid = min(run-remaining schedule F7,
+//      market-tau schedule FIX B); completion requires full depth)
 //   2. two-tier stop-loss (F5 hard stop)
 //   3. normal ladder (F4: VWAP price test + full-depth requirement)
 // While a crossing is projected but the exit price is below the demanded
@@ -652,22 +709,38 @@ function decideExit(obs, pos, model, pace) {
 
   // 1. Crossing close: eligible volume jumps by buy_gross + sell_gross
   // when this cycle closes (the open cycle's buy leg is NOT yet in
-  // eligibleVolumeUsd). The demanded bid steps down as the deadline
-  // approaches (F7): 0.99 normally, 0.95 inside 45 min, then — only when
-  // this sale completes the crossing — 0.90 inside 30 min and 0.50 inside
-  // the final 2 min. Qualification is a moment, not an end state: there
-  // is no separate "dump to get flat" rule.
+  // eligibleVolumeUsd). FIX B: completion may be claimed ONLY on a
+  // full-depth sale — a partial fill does not close the cycle and
+  // credits $0 volume, so on partial depth this branch does not fire
+  // and the position falls through to the stops/ladder below.
+  // The demanded bid is min(run-remaining schedule, market-tau
+  // schedule). The run schedule (F7): 0.99 normally, 0.95 inside 45 min,
+  // then 0.90 inside 30 min and 0.50 inside the final 2 min. The tau
+  // schedule (FIX B) applies because this sale completes the crossing:
+  // tau <= 12 -> 0.98, tau <= 5 -> 0.95, tau <= 2 -> 0.90 (no relief
+  // above tau 12). v3.1 used the run schedule alone, so at tau = 8 with
+  // hours of run left it demanded 0.99, refused a 0.985 VWAP, and the
+  // market settled — the crossing was lost outright. Qualification is
+  // a moment, not an end state: there is no separate "dump to get
+  // flat" rule.
   const projected = obs.volume + pos.buy_gross_usd + ev.vwap * ev.filledShares;
-  const crossingPending = projected >= obs.targetVolume;
+  const crossingPending = ev.full && projected >= obs.targetVolume;
   if (crossingPending) {
-    let needBid = CROSSING_BID_RICH;
+    let runBid = CROSSING_BID_RICH;
     if (remaining !== null) {
-      if (remaining < CROSSING_FINAL_SEC) needBid = CROSSING_FINAL_BID;
-      else if (remaining < CROSSING_LATE_SEC) needBid = CROSSING_LATE_BID;
-      else if (remaining < CROSSING_FORCED_REMAINING_SEC) needBid = CROSSING_BID_FORCED;
+      if (remaining < CROSSING_FINAL_SEC) runBid = CROSSING_FINAL_BID;
+      else if (remaining < CROSSING_LATE_SEC) runBid = CROSSING_LATE_BID;
+      else if (remaining < CROSSING_FORCED_REMAINING_SEC) runBid = CROSSING_BID_FORCED;
     }
+    let tauBid = Infinity;
+    if (obs.tau <= CROSSING_TAU_2_SEC) tauBid = CROSSING_TAU_2_BID;
+    else if (obs.tau <= CROSSING_TAU_5_SEC) tauBid = CROSSING_TAU_5_BID;
+    else if (obs.tau <= CROSSING_TAU_12_SEC) tauBid = CROSSING_TAU_12_BID;
+    const needBid = Math.min(runBid, tauBid);
+    const binding = needBid === tauBid && needBid === runBid ? 'run+tau schedules'
+      : needBid === tauBid ? 'tau schedule' : 'run schedule';
     if (ev.vwap >= needBid) {
-      return { body: { action: 'SELL' }, reason: `crossing close: projected volume ${projected.toFixed(2)} >= ${obs.targetVolume}, vwap ${ev.vwap} >= ${needBid}` };
+      return { body: { action: 'SELL' }, reason: `crossing close: projected volume ${projected.toFixed(2)} >= ${obs.targetVolume}, vwap ${ev.vwap} >= ${needBid} (${binding})` };
     }
   }
 
@@ -728,6 +801,13 @@ function decideEntry(obs, model, pace, st, mem) {
   const favYes = model.projAvg > obs.K;
   const outcome = favYes ? 'YES' : 'NO';
   const book = obs.books[outcome];
+  // FIX D: honor the favored book's minOrderSize (parsed at
+  // normalization, hardcoded to 5 before v3.2). shareCount drives every
+  // sizing, affordability and depth computation below; the sample
+  // schema's 5 remains the floor when the field is absent or <= 5.
+  const shareCount = isNum(book.minOrderSize) && book.minOrderSize > MIN_SHARES
+    ? book.minOrderSize
+    : MIN_SHARES;
   const ask = bestAsk(book);
   if (ask === null) {
     return { body: { action: 'HOLD' }, reason: `no ask on favored side ${outcome} (one-sided book)` };
@@ -738,31 +818,32 @@ function decideEntry(obs, model, pace, st, mem) {
   const zFav = Math.abs(model.z);
   const cashCap = Math.min(obs.cash, obs.maxBuy);
   const bExp = expectedExitBid(tau);
-  const aAfford = maxAffordableAsk(cashCap);
+  const aAfford = maxAffordableAsk(cashCap, shareCount);
   const aLimit0 = Math.min(ASK_HARD_CAP, maxGateAsk(bExp, 0), aAfford);
   const aLimitMu = Math.min(ASK_HARD_CAP, maxGateAsk(bExp, pace.mu), aAfford);
 
   // Depth gates shared by every entry path: ask depth within the limit
-  // price must cover 5 shares, and there must be immediate exit depth:
-  // >= 5 shares of bids at most one tick (0.01) below the entry ask (the
-  // house bot's immediate-exit requirement; see README note).
+  // price must cover shareCount shares, and there must be immediate exit
+  // depth: >= shareCount shares of bids at most one tick (0.01) below
+  // the entry ask (the house bot's immediate-exit requirement; see
+  // README note).
   const depthOk = (limit) => {
-    if (askDepthWithin(book, limit) < MIN_SHARES) {
-      return `ask depth within limit ${limit.toFixed(3)} < ${MIN_SHARES} shares`;
+    if (askDepthWithin(book, limit) < shareCount) {
+      return `ask depth within limit ${limit.toFixed(3)} < ${shareCount} shares`;
     }
     const exitLevel = Math.max(ask - 0.01, 0.90);
-    if (bidDepthAtOrAbove(book, exitLevel) < MIN_SHARES) {
-      return `no immediate exit depth: < ${MIN_SHARES} shares bid at >= ${exitLevel.toFixed(2)}`;
+    if (bidDepthAtOrAbove(book, exitLevel) < shareCount) {
+      return `no immediate exit depth: < ${shareCount} shares bid at >= ${exitLevel.toFixed(2)}`;
     }
     return null;
   };
 
   // ---- Recovery mode (F8): cash below the cost of 5 shares @ 0.97.
   // Recovery entries are NORMAL cycles: strict z gate, round-trip gate at
-  // mu = 0, exactly 5 shares affordable at the current ask, F1 sizing —
-  // and they exit through the normal ladder/stops. (v3 marked them
-  // harvest / hold-to-settlement; that turned a small bankroll into a
-  // sequence of all-or-nothing settlement bets.)
+  // mu = 0, exactly shareCount shares affordable at the current ask, F1
+  // sizing — and they exit through the normal ladder/stops. (v3 marked
+  // them harvest / hold-to-settlement; that turned a small bankroll into
+  // a sequence of all-or-nothing settlement bets.)
   if (obs.cash < RECOVERY_TRIGGER_CASH) {
     if (obs.cash < RECOVERY_MIN_CASH) {
       return { body: { action: 'HOLD' }, reason: `recovery: cash ${obs.cash.toFixed(2)} < ${RECOVERY_MIN_CASH} floor` };
@@ -773,14 +854,14 @@ function decideEntry(obs, model, pace, st, mem) {
       return { body: { action: 'HOLD' }, reason: `recovery: z_fav ${zFav.toFixed(2)} < ${Gr.toFixed(2)} (strict)` };
     }
     if (aAfford < ask) {
-      return { body: { action: 'HOLD' }, reason: `recovery: cannot afford ${MIN_SHARES} shares at ask ${ask} (affordable up to ${aAfford.toFixed(3)})` };
+      return { body: { action: 'HOLD' }, reason: `recovery: cannot afford ${shareCount} shares at ask ${ask} (affordable up to ${aAfford.toFixed(3)})` };
     }
     if (aLimit0 < ask) {
       return { body: { action: 'HOLD' }, reason: `recovery: round-trip gate at mu=0: limit ask ${aLimit0.toFixed(4)} < ask ${ask}` };
     }
     const dFail = depthOk(aLimit0);
     if (dFail) return { body: { action: 'HOLD' }, reason: `recovery: ${dFail}` };
-    const maxCashUsd = sizeMaxCash(aLimit0, obs);
+    const maxCashUsd = sizeMaxCash(aLimit0, obs, shareCount);
     if (maxCashUsd <= 0) {
       return { body: { action: 'HOLD' }, reason: 'recovery: non-positive size' };
     }
@@ -812,7 +893,7 @@ function decideEntry(obs, model, pace, st, mem) {
   if (ask <= aLimitMu) {
     const dFail = depthOk(aLimitMu);
     if (dFail) return { body: { action: 'HOLD' }, reason: dFail };
-    const maxCashUsd = sizeMaxCash(aLimitMu, obs);
+    const maxCashUsd = sizeMaxCash(aLimitMu, obs, shareCount);
     if (maxCashUsd <= 0) {
       return { body: { action: 'HOLD' }, reason: 'non-positive size' };
     }
@@ -829,6 +910,16 @@ function decideEntry(obs, model, pace, st, mem) {
   // instead of banned. The outer bound is the gate at the controller's mu
   // cap (MU_SPEND_CAP): the most the pace controller can ever authorize
   // per $1 of volume; the count budget below does the actual rationing.
+  //
+  // FIX A (v3.2): the expensive class NEVER fires in BANK. BANK's rule
+  // is absolute — mu = 0, never pay for volume — because qualifiers are
+  // ranked by settled cash at the crossing, the exact quantity an
+  // expensive cycle spends ($0.0588 against a $0 authorization). In
+  // BANK an ask above the mu=0 limit is simply not entered; the count
+  // budget rations the class in SPEND/CRUISE only.
+  if (pace.mode === 'BANK') {
+    return { body: { action: 'HOLD' }, reason: `expensive class banned in BANK: ask ${ask} > mu=0 limit ${aLimitMu.toFixed(4)} (BANK never pays for volume)` };
+  }
   const aLimitOuter = Math.min(ASK_HARD_CAP, maxGateAsk(bExp, MU_SPEND_CAP), aAfford);
   if (ask > aLimitOuter) {
     return { body: { action: 'HOLD' }, reason: `round-trip/affordability gate: limit ask ${aLimitOuter.toFixed(4)} < ask ${ask} (b_exp ${bExp}, mu cap ${MU_SPEND_CAP}, ${pace.mode})` };
@@ -837,8 +928,8 @@ function decideEntry(obs, model, pace, st, mem) {
     return { body: { action: 'HOLD' }, reason: `expensive class: tau ${tau} < 40 (${pace.mode})` };
   }
   const bid = bestBid(book);
-  if (bid === null || bid < 0.97 || bidDepthAtOrAbove(book, 0.97) < MIN_SHARES) {
-    return { body: { action: 'HOLD' }, reason: `expensive class: need best bid >= 0.97 with >= ${MIN_SHARES} shares depth (bid ${bid})` };
+  if (bid === null || bid < 0.97 || bidDepthAtOrAbove(book, 0.97) < shareCount) {
+    return { body: { action: 'HOLD' }, reason: `expensive class: need best bid >= 0.97 with >= ${shareCount} shares depth (bid ${bid})` };
   }
   let Gs = zGate(tau, 150); // strict gate, never the loose one
   if (ask < TAIL_ASK) Gs *= 2;
@@ -847,17 +938,24 @@ function decideEntry(obs, model, pace, st, mem) {
   }
   // Count budget: after paying for this expensive cycle, the remaining
   // cash must still cover every other needed cycle at the cheap rate,
-  // on top of one max buy ($4.96) plus the $0.70 stop reserve.
+  // on top of one max buy ($4.96) plus the $0.70 stop reserve. FIX D:
+  // per-cycle costs and per-cycle volume scale linearly with shareCount
+  // (the cycles-needed figure here is recomputed at this entry's share
+  // count; the pace controller's own cyclesNeeded stays the 5-share
+  // reference, as the favored side is unknown when pace is computed).
+  const cheapCost = CHEAP_CYCLE_COST * shareCount / MIN_SHARES;
+  const expensiveCost = EXPENSIVE_CYCLE_COST * shareCount / MIN_SHARES;
+  const cyclesNeededHere = Math.ceil(pace.Vrem / (shareCount * PER_SHARE_CYCLE_VOLUME));
   const maxExpensive = Math.floor(
-    Math.max(0, obs.cash - FREE_CASH_FLOOR - STOP_RESERVE - CHEAP_CYCLE_COST * pace.cyclesNeeded)
-    / (EXPENSIVE_CYCLE_COST - CHEAP_CYCLE_COST),
+    Math.max(0, obs.cash - FREE_CASH_FLOOR - STOP_RESERVE - cheapCost * cyclesNeededHere)
+    / (expensiveCost - cheapCost),
   );
   if (mem.expensiveUsed >= maxExpensive) {
     return { body: { action: 'HOLD' }, reason: `expensive class: count budget exhausted (${mem.expensiveUsed}/${maxExpensive})` };
   }
   const dFail = depthOk(aLimitOuter);
   if (dFail) return { body: { action: 'HOLD' }, reason: `expensive class: ${dFail}` };
-  const maxCashUsd = sizeMaxCash(aLimitOuter, obs);
+  const maxCashUsd = sizeMaxCash(aLimitOuter, obs, shareCount);
   if (maxCashUsd <= 0) {
     return { body: { action: 'HOLD' }, reason: 'expensive class: non-positive size' };
   }
@@ -962,6 +1060,6 @@ const isMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv
 if (isMain) {
   const port = Number(process.env.PORT) || 8080;
   createDecideServer().listen(port, () => {
-    console.log(`yeno-bot v3.1 /decide listening on :${port}`);
+    console.log(`yeno-bot v3.2 /decide listening on :${port}`);
   });
 }

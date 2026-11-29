@@ -1,4 +1,4 @@
-// Selftest v3.1: boots the real server on an ephemeral port and sends
+// Selftest v3.2: boots the real server on an ephemeral port and sends
 // observations in the EXACT official schema (market / account / rules /
 // reference / books with L2 [[price, size], ...] arrays) through HTTP.
 // A fresh server per case keeps the in-process memory isolated.
@@ -45,6 +45,7 @@ function obs({
   refAge = 0.6, targetAge = 5, provisional = false,
   yesBids = [[0.96, 100]], yesAsks = [[0.97, 100]],
   noBids = [[0.02, 100]], noAsks = [[0.03, 100]],
+  yesMin = 5, noMin = 5,
   maxBuy = 5, target = 1000,
 } = {}) {
   return {
@@ -62,8 +63,8 @@ function obs({
       targetProvisional: provisional,
     },
     books: {
-      YES: { bids: yesBids, asks: yesAsks, minOrderSize: 5 },
-      NO: { bids: noBids, asks: noAsks, minOrderSize: 5 },
+      YES: { bids: yesBids, asks: yesAsks, minOrderSize: yesMin },
+      NO: { bids: noBids, asks: noAsks, minOrderSize: noMin },
     },
   };
 }
@@ -75,17 +76,28 @@ function pos(marketId, outcome, shares, buyGross) {
   };
 }
 
-// Drive one full cycle in a market (position open -> null) so memory
-// records a completed cycle event. Inert prices (S = K) throughout.
-async function driveCycle(url, { ts, marketId, volumeAfter = 0, cyclesAfter = 0 }) {
+// Drive one full cycle in a market (position open -> null). FIX C: pace
+// cycle events are sourced from account.completedCycles deltas, so the
+// harness carries the account state on BOTH calls — the open call shows
+// the pre-cycle state (cyclesBefore/volumeBefore), the flat call shows
+// the completed state (defaults: exactly +1 cycle, +9.8 volume). The
+// position disappearance alone no longer records a pace event.
+async function driveCycle(url, {
+  ts, marketId,
+  cyclesBefore = 0, volumeBefore = 0,
+  cyclesAfter = null, volumeAfter = null,
+}) {
+  const cA = cyclesAfter === null ? cyclesBefore + 1 : cyclesAfter;
+  const vA = volumeAfter === null ? volumeBefore + 9.8 : volumeAfter;
   await post(url, obs({
     ts, marketId, tau: 120, S: 100000, K: 100000,
+    cycles: cyclesBefore, volume: volumeBefore,
     position: pos(marketId, 'YES', 5, 4.85),
     yesBids: [[0.50, 100]], yesAsks: [[0.51, 100]],
   }));
   await post(url, obs({
     ts: ts + 50, marketId, tau: 120, S: 100000, K: 100000,
-    volume: volumeAfter, cycles: cyclesAfter,
+    cycles: cA, volume: vA,
     yesBids: [[0.50, 100]], yesAsks: [[0.51, 100]],
   }));
 }
@@ -275,7 +287,7 @@ await withServer(async (url) => {
   for (let i = 0; i < 12; i += 1) {
     await driveCycle(url, {
       ts: T0 + i * 700, marketId: `b${i}`,
-      volumeAfter: (i + 1) * 9.8, cyclesAfter: i + 1,
+      cyclesBefore: i, volumeBefore: i * 9.8,
     });
   }
   const r = await post(url, obs({
@@ -319,18 +331,23 @@ await withServer(async (url) => {
 });
 
 // (N2) F2 drought pace: 6 cycles complete early; the clock then jumps
-// +2h with NO new cycles while the account claims 30 lifetime cycles.
-// v3's fallback (last hour empty -> account lifetime average) read this
-// as rho ~ 4 -> BANK. The min(lifetime, 3h) memory rate must NOT bank:
-// probe decision (z 4.17 < strict 5) reports mode SPEND.
+// +2h with NO new cycles — the account itself still reports 6 completed
+// cycles (a drought means no completions anywhere; under FIX C the
+// account is the event source). v3's fallback (last hour empty ->
+// account lifetime average) read a drought as rho ~ 4 -> BANK. The
+// min(lifetime, 3h) memory rate must NOT bank: probe decision
+// (z 4.17 < strict 5) reports mode SPEND.
 await withServer(async (url) => {
   await post(url, obs({ ts: T0, marketId: 'dstart' })); // pristine anchor
   for (let i = 0; i < 6; i += 1) {
-    await driveCycle(url, { ts: T0 + 100 + i * 120, marketId: `d${i}` });
+    await driveCycle(url, {
+      ts: T0 + 100 + i * 120, marketId: `d${i}`,
+      cyclesBefore: i, volumeBefore: i * 9.8,
+    });
   }
   const r = await post(url, obs({
     ts: T0 + 7860, marketId: 'dprobe', tau: 30, S: 100070, K: 100000,
-    cash: 10, volume: 294, cycles: 30,
+    cash: 10, volume: 294, cycles: 6,
   }));
   check('N2. drought after early cycles -> pace mode is not BANK',
     r.status === 200 && r.json?.action === 'HOLD'
@@ -397,7 +414,7 @@ await withServer(async (url) => {
   for (let i = 0; i < 12; i += 1) {
     await driveCycle(url, {
       ts: T0 + 200 + i * 100, marketId: `n6c${i}`,
-      volumeAfter: (i + 1) * 9.8, cyclesAfter: i + 1,
+      cyclesBefore: i, volumeBefore: i * 9.8,
     });
   }
   const r2 = await post(url, obs({
@@ -451,6 +468,160 @@ await withServer(async (url) => {
     r1.status === 200 && r1.json?.action === 'SELL' && /crossing/.test(r1.reason)
       && r2.status === 200 && r2.json?.action === 'HOLD' && /entries blocked/.test(r2.reason),
     `sell: ${JSON.stringify(r1.json)} (${r1.reason}); entry: ${JSON.stringify(r2.json)} (${r2.reason})`);
+});
+
+// (A1) FIX A: expensive class banned in BANK. Same BANK setup as case 15
+// (>= 2h elapsed, >= 12 account cycles, rho above the line), then an
+// ask 0.98 / bid 0.97 setup with a huge z and count budget available.
+// v3.1 issued an expensive BUY here (probe A in the audit: "count 1/79
+// (BANK)") — spending settled cash at mu = 0. v3.2 must HOLD.
+await withServer(async (url) => {
+  await post(url, obs({ ts: T0, marketId: 'a1start' })); // pristine anchor
+  for (let i = 0; i < 12; i += 1) {
+    await driveCycle(url, {
+      ts: T0 + i * 700, marketId: `a1b${i}`,
+      cyclesBefore: i, volumeBefore: i * 9.8,
+    });
+  }
+  const r = await post(url, obs({
+    ts: T0 + 8000, marketId: 'a1final', tau: 50, S: 101000, K: 100000,
+    cash: 10, volume: 500, cycles: 52,
+    yesBids: [[0.97, 100]], yesAsks: [[0.98, 100]],
+  }));
+  check('A1. BANK + ask 0.98 + budget available -> HOLD (expensive banned in BANK)',
+    r.status === 200 && r.json?.action === 'HOLD' && /BANK/.test(r.reason),
+    `got ${JSON.stringify(r.json)} (${r.reason})`);
+});
+
+// (B1) FIX B: crossing close steps down with market tau. Volume 992,
+// position buy_gross 4.9, tau=8, full-depth VWAP 0.985: the sale
+// completes the crossing (projected 1001.83). v3.1 demanded the run
+// schedule's 0.99 (clock unknown) and HOLD ("crossing pending") while
+// the market settled. The tau schedule (tau <= 12 -> 0.98) must SELL.
+await withServer(async (url) => {
+  const r = await post(url, obs({
+    ts: T0, marketId: 'b1', tau: 8, cash: 5, volume: 992,
+    position: pos('b1', 'YES', 5, 4.9),
+    yesBids: [[0.985, 100]], yesAsks: [[0.99, 100]],
+  }));
+  check('B1. crossing at tau=8, VWAP 0.985 -> SELL (tau schedule)',
+    r.status === 200 && r.json?.action === 'SELL' && /crossing/.test(r.reason)
+      && /tau schedule/.test(r.reason),
+    `got ${JSON.stringify(r.json)} (${r.reason})`);
+});
+
+// (B2) FIX B rung boundary: same crossing setup at tau=8 with VWAP 0.96
+// is below the tau<=12 rung (0.98) -> HOLD; at tau=4 the tau<=5 rung
+// (0.95) applies -> SELL.
+await withServer(async (url) => {
+  const base = {
+    marketId: 'b2', cash: 5, volume: 992,
+    position: pos('b2', 'YES', 5, 4.9),
+    yesBids: [[0.96, 100]], yesAsks: [[0.97, 100]],
+  };
+  const r1 = await post(url, obs({ ts: T0, tau: 8, ...base }));
+  const r2 = await post(url, obs({ ts: T0 + 4, tau: 4, ...base }));
+  check('B2. crossing VWAP 0.96: tau=8 -> HOLD, tau=4 -> SELL (tau<=5 rung)',
+    r1.status === 200 && r1.json?.action === 'HOLD'
+      && r2.status === 200 && r2.json?.action === 'SELL' && /crossing/.test(r2.reason),
+    `tau8: ${JSON.stringify(r1.json)} (${r1.reason}); tau4: ${JSON.stringify(r2.json)} (${r2.reason})`);
+});
+
+// (B3) FIX B full-depth completion: volume 996, buy_gross 4.9, only 2 of
+// 5 shares bid at 0.99. The partial projection (1002.88) must NOT claim
+// completion — a partial fill closes nothing and credits $0 — and the
+// ladder's own full-depth rule blocks it too. Model probability is high
+// (S >> K) so no stop fires. v3.1 SOLD here (audit probe E).
+await withServer(async (url) => {
+  const r = await post(url, obs({
+    ts: T0, marketId: 'b3', tau: 8, cash: 5, volume: 996,
+    position: pos('b3', 'YES', 5, 4.9),
+    yesBids: [[0.99, 2]], yesAsks: [[0.999, 100]],
+  }));
+  check('B3. crossing on 2/5 depth at 0.99 -> HOLD (no completion on partial depth)',
+    r.status === 200 && r.json?.action === 'HOLD',
+    `got ${JSON.stringify(r.json)} (${r.reason})`);
+});
+
+// (C1) FIX C: pace events come from account.completedCycles deltas, not
+// position disappearance. Drive 11 real cycles (account-counted), then
+// a position disappears with completedCycles UNCHANGED (a settlement):
+// memory must still hold 11 events, so BANK (needs >= 12) stays locked
+// and the z-fail probe reports CRUISE. Then a disappearance WITH the
+// account incremented to 12 credits the event: the same probe now
+// reports BANK.
+await withServer(async (url) => {
+  await post(url, obs({ ts: T0, marketId: 'cstart' })); // pristine anchor
+  for (let i = 0; i < 11; i += 1) {
+    await driveCycle(url, {
+      ts: T0 + 100 + i * 100, marketId: `c${i}`,
+      cyclesBefore: i, volumeBefore: i * 9.8,
+    });
+  }
+  // Phantom disappearance: position gone, account cycles unchanged (11).
+  await post(url, obs({
+    ts: T0 + 1300, marketId: 'cphant', tau: 120, S: 100000, K: 100000,
+    cycles: 11, volume: 107.8,
+    position: pos('cphant', 'YES', 5, 4.85),
+    yesBids: [[0.50, 100]], yesAsks: [[0.51, 100]],
+  }));
+  await post(url, obs({
+    ts: T0 + 1350, marketId: 'cphant', tau: 120, S: 100000, K: 100000,
+    cycles: 11, volume: 107.8,
+    yesBids: [[0.50, 100]], yesAsks: [[0.51, 100]],
+  }));
+  const probe = (ts, marketId, cycles) => post(url, obs({
+    ts, marketId, tau: 30, S: 100070, K: 100000,
+    cash: 10, volume: 500, cycles,
+  }));
+  const p1 = await probe(T0 + 8000, 'cprobe1', 11);
+  const ok1 = p1.json?.action === 'HOLD' && /CRUISE/.test(p1.reason) && !/BANK/.test(p1.reason);
+  // Credited disappearance: account increments 11 -> 12 as it closes.
+  await post(url, obs({
+    ts: T0 + 8100, marketId: 'ccredit', tau: 120, S: 100000, K: 100000,
+    cycles: 11, volume: 500,
+    position: pos('ccredit', 'YES', 5, 4.85),
+    yesBids: [[0.50, 100]], yesAsks: [[0.51, 100]],
+  }));
+  await post(url, obs({
+    ts: T0 + 8150, marketId: 'ccredit', tau: 120, S: 100000, K: 100000,
+    cycles: 12, volume: 509.8,
+    yesBids: [[0.50, 100]], yesAsks: [[0.51, 100]],
+  }));
+  const p2 = await probe(T0 + 8200, 'cprobe2', 12);
+  check('C1. disappearance without account increment -> not credited; with increment -> credited',
+    ok1 && p2.status === 200 && p2.json?.action === 'HOLD' && /BANK/.test(p2.reason),
+    `phantom probe: ${JSON.stringify(p1.json)} (${p1.reason}); credited probe: ${JSON.stringify(p2.json)} (${p2.reason})`);
+});
+
+// (D1) FIX D: minOrderSize 10 on both books, ask 0.90, strong z. Ten
+// shares at 0.90 cost ~$9.15 — unaffordable under the $5 cap (10 shares
+// need ask <= ~0.47) -> HOLD. v3.1 sized for 5 shares and BUY (audit
+// probe C).
+await withServer(async (url) => {
+  const r = await post(url, obs({
+    ts: T0, marketId: 'd1x', tau: 30, yesMin: 10, noMin: 10,
+    yesBids: [[0.96, 100]], yesAsks: [[0.90, 100]],
+  }));
+  check('D1. minOrderSize 10, ask 0.90 -> HOLD (10 shares unaffordable under $5 cap)',
+    r.status === 200 && r.json?.action === 'HOLD' && /affordability/.test(r.reason),
+    `got ${JSON.stringify(r.json)} (${r.reason})`);
+});
+
+// (D2) FIX D: minOrderSize 10, ask 0.45, strong z, depth ok. The rules
+// cap (maximumBuyCashUsd 4.72) puts the affordability limit at the ask,
+// so sizing lands exactly on the ceiled 10-share cost at 0.45:
+// ceilCents(10 * buyCostPerShare(0.45)) = ceilCents(4.71825) = 4.72.
+await withServer(async (url) => {
+  const r = await post(url, obs({
+    ts: T0, marketId: 'd2x', tau: 30, yesMin: 10, noMin: 10, maxBuy: 4.72,
+    yesBids: [[0.96, 100]], yesAsks: [[0.45, 100]],
+  }));
+  check('D2. minOrderSize 10, ask 0.45 -> BUY, maxCashUsd = 4.72 (10-share ceil sizing)',
+    r.status === 200 && r.json?.action === 'BUY' && r.json?.outcome === 'YES'
+      && typeof r.json?.maxCashUsd === 'number'
+      && Math.abs(r.json.maxCashUsd - 4.72) < 1e-9,
+    `got ${JSON.stringify(r.json)} (${r.reason})`);
 });
 
 console.log(failures === 0 ? '\nALL TESTS PASSED' : `\n${failures} TEST(S) FAILED`);
