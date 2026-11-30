@@ -1,4 +1,4 @@
-// YeNo Volume Bot v3.4 — POST /decide endpoint (v3.3 baseline + PARK-and-carry)
+// YeNo Volume Bot v3.5 — POST /decide endpoint (v3.4 + split-exit crossing-projection guard, patch (a) only)
 // Zero-dependency Node.js (node:http only).
 //
 // Competition: builderr.ai YeNo qualification round (paper trading).
@@ -832,7 +832,23 @@ function decideExit(obs, pos, model, pace) {
   // market settled — the crossing was lost outright. Qualification is
   // a moment, not an end state: there is no separate "dump to get
   // flat" rule.
-  const projected = obs.volume + pos.buy_gross_usd + ev.vwap * ev.filledShares;
+  // v3.5 patch (a): split-exit guard. After a partial SELL fill, the
+  // snapshot's sell_gross_usd is the already-sold part of THIS cycle and
+  // must count toward the crossing projection — but only when the
+  // snapshot self-proves a split exit: sell_gross_usd > 0 AND
+  // buy_gross_usd / shares > 1.0 (a full position's per-share buy gross
+  // can never exceed the 0.99 max buy price; a residual-share snapshot
+  // inflates the ratio, e.g. 9.800). The credit is capped at $5.50: one
+  // cycle holds ~5 shares bought for <= $5 all-in, so its total sell
+  // gross cannot exceed ~5.5 shares x $0.99. In every other snapshot
+  // shape (sell_gross 0 / missing / full position) this adds exactly 0
+  // and behavior is identical to v3.4.
+  let splitSellGross = 0;
+  if (isNum(pos.sell_gross_usd) && pos.sell_gross_usd > 0 && pos.shares > 0
+    && pos.buy_gross_usd / pos.shares > 1.0) {
+    splitSellGross = Math.min(pos.sell_gross_usd, 5.50);
+  }
+  const projected = obs.volume + pos.buy_gross_usd + splitSellGross + ev.vwap * ev.filledShares;
   const crossingPending = ev.full && projected >= obs.targetVolume;
   if (crossingPending) {
     let runBid = CROSSING_BID_RICH;
