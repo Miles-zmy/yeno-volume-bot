@@ -1,11 +1,27 @@
+// Selftest v3.4: boots the real server on an ephemeral port and sends
+// observations in the EXACT official schema (market / account / rules /
+// reference / books with L2 [[price, size], ...] arrays) through HTTP.
+// A fresh server per case keeps the in-process memory isolated.
+// Two suites in one file, each in its own block scope:
+//   - baseline v3.3 suite: 39 checks
+//   - PARK suite (P1-P12): 15 checks
+// Run:  node selftest.mjs
+
+import { readFile } from 'node:fs/promises';
+import { createDecideServer } from './server.mjs';
+
+let totalFailures = 0;
+
+// ===========================================================================
+// Baseline v3.3 suite (39 checks)
+// ===========================================================================
+{
 // Selftest v3.3: boots the real server on an ephemeral port and sends
 // observations in the EXACT official schema (market / account / rules /
 // reference / books with L2 [[price, size], ...] arrays) through HTTP.
 // A fresh server per case keeps the in-process memory isolated.
 // Run:  node selftest.mjs
 
-import { readFile } from 'node:fs/promises';
-import { createDecideServer } from './server.mjs';
 
 let failures = 0;
 function check(name, cond, detail) {
@@ -746,6 +762,323 @@ await withServer(async (url) => {
       && Math.abs(r.json.maxCashUsd - 4.80) < 1e-9,
     `got ${JSON.stringify(r.json)} (${r.reason})`);
 });
+  totalFailures += failures;
+}
 
-console.log(failures === 0 ? '\nALL TESTS PASSED' : `\n${failures} TEST(S) FAILED`);
-process.exit(failures === 0 ? 0 : 1);
+// ===========================================================================
+// PARK suite (15 checks)
+// ===========================================================================
+{
+// PARK-and-carry selftests (P1-P12). Boots the shipped v3.4 server
+// (./server.mjs) per case.
+// Run:  node selftest-park.mjs
+
+
+let failures = 0;
+function check(name, cond, detail) {
+  console.log(`${cond ? 'PASS' : 'FAIL'}  ${name}${detail ? `  — ${detail}` : ''}`);
+  if (!cond) failures += 1;
+}
+
+async function withServer(fn) {
+  const server = createDecideServer();
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const url = `http://127.0.0.1:${server.address().port}/decide`;
+  try { await fn(url); } finally { server.close(); }
+}
+
+async function post(url, body) {
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const text = await res.text();
+  let json = null;
+  try { json = JSON.parse(text); } catch { /* leave null */ }
+  return { status: res.status, json, reason: res.headers.get('x-decision-reason') || '' };
+}
+
+const T0 = 1789900000;
+const H = 3600;
+
+function obs({
+  ts, marketId = 'm1', tau = 30, K = 100000, S = 101000,
+  cash = 12, volume = 991, cycles = 50, position = null,
+  yesBids = [[0.96, 100]], yesAsks = [[0.97, 100]],
+  noBids = [[0.02, 100]], noAsks = [[0.03, 100]],
+} = {}) {
+  return {
+    schemaVersion: 1,
+    timestamp: ts,
+    market: { id: marketId, secondsToClose: tau },
+    account: { cashUsd: cash, eligibleVolumeUsd: volume, completedCycles: cycles, position },
+    rules: {
+      maximumBuyCashUsd: 5, targetVolumeUsd: 1000,
+      evaluationWindowHours: 24, onePositionAtATime: true, buyFeesIncludedInMaximum: true,
+    },
+    reference: {
+      btcMidUsd: S, openingTargetUsd: K,
+      observedAt: ts - 0.6, targetObservedAt: ts - 5,
+      targetProvisional: false,
+    },
+    books: {
+      YES: { bids: yesBids, asks: yesAsks, minOrderSize: 5 },
+      NO: { bids: noBids, asks: noAsks, minOrderSize: 5 },
+    },
+  };
+}
+
+function pos(marketId, outcome, shares, buyGross) {
+  return {
+    market_id: marketId, outcome, shares,
+    buy_gross_usd: buyGross, buy_fees_usd: 0.06, sell_gross_usd: 0, sell_fees_usd: 0,
+  };
+}
+
+// Anchor the run clock with a pristine call (cash 10, volume 0, flat),
+// 10h before the scenario time. Neutral books (S = K, no edge).
+async function anchor(url, scenarioTs) {
+  await post(url, obs({
+    ts: scenarioTs - 10 * H, marketId: 'anchor', tau: 120,
+    S: 100000, K: 100000, cash: 10, volume: 0, cycles: 0,
+    yesBids: [[0.50, 100]], yesAsks: [[0.51, 100]],
+  }));
+}
+
+// Strong-favorite flat call in the park zone (volume 991, cash 12,
+// elapsed 10h, remaining 14h). Stateless A (no ticks): z is huge.
+function parkSignal(ts, extra = {}) {
+  return obs({ ts, marketId: 'mp', tau: 30, ...extra });
+}
+
+// P1: park trigger + carry entry at ask 0.97, cap-exact size 4.91.
+await withServer(async (url) => {
+  const ts = T0 + 10 * H;
+  await anchor(url, ts);
+  const r = await post(url, parkSignal(ts));
+  check('P1. park zone strong favorite ask 0.97 -> park carry BUY, size 4.91',
+    r.json?.action === 'BUY' && r.json?.outcome === 'YES'
+      && Math.abs(r.json?.maxCashUsd - 4.91) < 1e-9
+      && /park carry entry/.test(r.reason),
+    `got ${JSON.stringify(r.json)} (${r.reason})`);
+});
+
+// P2: ask 0.98 above carry cap -> HOLD while parked (baseline would take
+// the expensive class at tau=45 with bid 0.97 depth: discriminator).
+await withServer(async (url) => {
+  const ts = T0 + 10 * H;
+  await anchor(url, ts);
+  const r = await post(url, obs({
+    ts, marketId: 'mp', tau: 45,
+    yesBids: [[0.97, 100]], yesAsks: [[0.98, 100]],
+  }));
+  check('P2. park zone ask 0.98 -> HOLD (no expensive-class fallback while parked)',
+    r.json?.action === 'HOLD' && /park:/.test(r.reason),
+    `got ${JSON.stringify(r.json)} (${r.reason})`);
+});
+
+// P3: carry position is NOT sold by crossing-close priority #1 / ladder.
+await withServer(async (url) => {
+  const ts = T0 + 10 * H;
+  await anchor(url, ts);
+  await post(url, parkSignal(ts)); // carry entry, marker set
+  const r = await post(url, obs({
+    ts: ts + 30, marketId: 'mp', tau: 30, cash: 7.09,
+    position: pos('mp', 'YES', 5, 4.85),
+    yesBids: [[0.99, 100]], yesAsks: [[0.99, 100]],
+  }));
+  check('P3. carry position with 0.99 bid in park window -> HOLD (no crossing sell)',
+    r.json?.action === 'HOLD' && /park carry/.test(r.reason),
+    `got ${JSON.stringify(r.json)} (${r.reason})`);
+});
+
+// P4: carry hard stop still fires on model collapse.
+await withServer(async (url) => {
+  const ts = T0 + 10 * H;
+  await anchor(url, ts);
+  await post(url, parkSignal(ts));
+  const r = await post(url, obs({
+    ts: ts + 30, marketId: 'mp', tau: 30, cash: 7.09, S: 99000,
+    position: pos('mp', 'YES', 5, 4.85),
+    yesBids: [[0.40, 100]], yesAsks: [[0.41, 100]],
+  }));
+  check('P4. carry position, model collapse, bid 0.40 >= floor 0.30 -> SELL (hard stop)',
+    r.json?.action === 'SELL' && /park carry hard stop/.test(r.reason),
+    `got ${JSON.stringify(r.json)} (${r.reason})`);
+});
+
+// P5: final window lifts PARK — the same carry position is then sold by
+// the baseline crossing close.
+await withServer(async (url) => {
+  const ts = T0 + 10 * H;
+  await anchor(url, ts);
+  await post(url, parkSignal(ts));
+  const r = await post(url, obs({
+    ts: T0 + 22.5 * H, marketId: 'mp', tau: 30, cash: 7.09,
+    position: pos('mp', 'YES', 5, 4.85),
+    yesBids: [[0.99, 100]], yesAsks: [[0.99, 100]],
+  }));
+  check('P5. carry position in final window (1.5h left) -> baseline crossing SELL',
+    r.json?.action === 'SELL' && /crossing close/.test(r.reason),
+    `got ${JSON.stringify(r.json)} (${r.reason})`);
+});
+
+// P6a: cash below the park floor (10.49) -> baseline path, not park.
+// Scenario built so the baseline actually buys: no account cycles
+// (pace = SPEND, not BANK), tau 45 (expensive class allowed), bid 0.97
+// depth for the expensive gate. Baseline takes the expensive class.
+await withServer(async (url) => {
+  const ts = T0 + 10 * H;
+  await anchor(url, ts);
+  const r = await post(url, obs({
+    ts, marketId: 'mp', tau: 45, cash: 10.49, cycles: 0,
+    yesBids: [[0.97, 100]], yesAsks: [[0.97, 100]],
+  }));
+  check('P6a. park zone cash 10.49 -> baseline BUY (not park carry)',
+    r.json?.action === 'BUY' && !/park carry/.test(r.reason),
+    `got ${JSON.stringify(r.json)} (${r.reason})`);
+});
+
+// P6b: cash above the park ceiling (17.51) -> baseline path, not park.
+await withServer(async (url) => {
+  const ts = T0 + 10 * H;
+  await anchor(url, ts);
+  const r = await post(url, obs({
+    ts, marketId: 'mp', tau: 45, cash: 17.51, cycles: 0,
+    yesBids: [[0.97, 100]], yesAsks: [[0.97, 100]],
+  }));
+  check('P6b. park zone cash 17.51 -> baseline BUY (not park carry)',
+    r.json?.action === 'BUY' && !/park carry/.test(r.reason),
+    `got ${JSON.stringify(r.json)} (${r.reason})`);
+});
+
+// P7: both completedCycles semantics — park eligibility and re-entry are
+// identical whether a carry settlement increments completedCycles or not.
+for (const [label, cyclesAfter] of [['sells-only', 50], ['settlements-counted', 51]]) {
+  await withServer(async (url) => {
+    const ts = T0 + 10 * H;
+    await anchor(url, ts);
+    await post(url, parkSignal(ts)); // carry entry in market mp
+    // Carry settled (win): flat again, volume unchanged, cash restored,
+    // completedCycles per the semantics under test. New market, new signal.
+    const r = await post(url, obs({
+      ts: ts + 400, marketId: 'mp2', tau: 30, cash: 12.09, cycles: cyclesAfter,
+    }));
+    check(`P7 (${label}). after carry settlement, park re-enters on next signal`,
+      r.json?.action === 'BUY' && /park carry entry/.test(r.reason),
+      `got ${JSON.stringify(r.json)} (${r.reason})`);
+  });
+}
+
+// P8: restart mid-carry — process 1 enters a carry; process 2 (fresh
+// memory: no marker, no clock anchor, exactly a real restart mid-run)
+// receives the position and treats it with baseline logic: the crossing
+// close sells it. Failure direction is toward baseline, never toward
+// holding an unclassifiable position.
+{
+  const ts = T0 + 10 * H;
+  await withServer(async (url) => {
+    await anchor(url, ts);
+    const r = await post(url, parkSignal(ts));
+    if (r.json?.action !== 'BUY') throw new Error(`P8 setup failed: ${r.reason}`);
+  });
+  await withServer(async (url) => {
+    const r = await post(url, obs({
+      ts: ts + 30, marketId: 'mp', tau: 30, cash: 7.09,
+      position: pos('mp', 'YES', 5, 4.85),
+      yesBids: [[0.99, 100]], yesAsks: [[0.99, 100]],
+    }));
+    check('P8. unmarked position (restart) in park zone -> baseline crossing SELL',
+      r.json?.action === 'SELL' && /crossing close/.test(r.reason),
+      `got ${JSON.stringify(r.json)} (${r.reason})`);
+  });
+}
+
+// P9: deadline interaction — inside the final window AND the last 600 s,
+// baseline F7 blocks entries entirely (park already lifted).
+await withServer(async (url) => {
+  const ts = T0 + 10 * H;
+  await anchor(url, ts);
+  const r = await post(url, obs({
+    ts: T0 + 24 * H - 500, marketId: 'mp', tau: 30,
+  }));
+  check('P9. flat in final 500s of run -> HOLD (baseline F7 entry block)',
+    r.json?.action === 'HOLD' && /entries blocked/.test(r.reason),
+    `got ${JSON.stringify(r.json)} (${r.reason})`);
+});
+
+// P10: park is bounded — no signal while parked is a HOLD, and once the
+// final window begins the baseline entry path resumes (strong signal at
+// 1.9h remaining produces a normal baseline BUY, not a park carry).
+await withServer(async (url) => {
+  const ts = T0 + 10 * H;
+  await anchor(url, ts);
+  const r1 = await post(url, obs({
+    ts, marketId: 'mp', tau: 30, S: 100000, // no edge: z ~ 0
+    yesBids: [[0.50, 100]], yesAsks: [[0.51, 100]],
+    noBids: [[0.49, 100]], noAsks: [[0.50, 100]],
+  }));
+  const r2 = await post(url, obs({ ts: T0 + 22.1 * H, marketId: 'mp2', tau: 30 }));
+  check('P10a. parked, no signal -> HOLD',
+    r1.json?.action === 'HOLD' && /park:/.test(r1.reason),
+    `got ${JSON.stringify(r1.json)} (${r1.reason})`);
+  check('P10b. final window, strong signal -> baseline BUY (park lifted, no stall)',
+    r2.json?.action === 'BUY' && !/park carry/.test(r2.reason),
+    `got ${JSON.stringify(r2.json)} (${r2.reason})`);
+});
+
+// Drive 62 account cycle events (50 in one batch + 12 recent) at a
+// non-park volume, so pace at the lift call reads BANK (rho >> 2.0,
+// memCycles 62, recent 3h rate high). Neutral books: no entries.
+async function driveBankPace(url) {
+  await post(url, obs({
+    ts: T0 + 20 * H, marketId: 'drv', tau: 120, S: 100000, K: 100000,
+    volume: 500, cycles: 50, yesBids: [[0.50, 100]], yesAsks: [[0.51, 100]],
+  }));
+  for (let c = 51; c <= 62; c += 1) {
+    await post(url, obs({
+      ts: T0 + 21 * H, marketId: 'drv', tau: 120, S: 100000, K: 100000,
+      volume: 500, cycles: c, yesBids: [[0.50, 100]], yesAsks: [[0.51, 100]],
+    }));
+  }
+}
+const liftCall = (url) => post(url, obs({
+  ts: T0 + 22.1 * H, marketId: 'mp', tau: 45, cash: 12, cycles: 62,
+  yesBids: [[0.97, 100]], yesAsks: [[0.97, 100]],
+}));
+
+// P11 (audit A26): run parked earlier; at the final window the pace
+// reads BANK (as it would if carry settlements inflated completedCycles).
+// Raw baseline would ban the expensive class and gate this 0.97 entry at
+// mu=0 -> HOLD -> lost crossing. The park-scoped neutralization
+// (BANK -> CRUISE for the entry) must produce a BUY.
+await withServer(async (url) => {
+  const ts = T0 + 10 * H;
+  await anchor(url, ts);
+  const entry = await post(url, parkSignal(ts, { cycles: 0 }));
+  if (entry.json?.action !== 'BUY') throw new Error(`P11 setup failed: ${entry.reason}`);
+  await driveBankPace(url);
+  const r = await liftCall(url);
+  check('P11. parked run, phantom-BANK pace in final window -> neutralized entry BUY',
+    r.json?.action === 'BUY' && !/park carry/.test(r.reason),
+    `got ${JSON.stringify(r.json)} (${r.reason})`);
+});
+
+// P12 (control): a run that NEVER parked, same BANK pace at the lift
+// call, must keep pure baseline behavior (BANK bans the entry -> HOLD).
+// Proves the neutralization is scoped to parked runs only.
+await withServer(async (url) => {
+  const ts = T0 + 10 * H;
+  await anchor(url, ts);
+  await driveBankPace(url);
+  const r = await liftCall(url);
+  check('P12. never-parked run, BANK pace in final window -> baseline HOLD (no neutralization)',
+    r.json?.action === 'HOLD' && /banned in BANK/.test(r.reason),
+    `got ${JSON.stringify(r.json)} (${r.reason})`);
+});
+  totalFailures += failures;
+}
+
+console.log(totalFailures === 0 ? '\nALL TESTS PASSED (39 baseline + 15 PARK)' : `\n${totalFailures} TEST(S) FAILED`);
+process.exit(totalFailures === 0 ? 0 : 1);

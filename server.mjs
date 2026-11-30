@@ -1,4 +1,4 @@
-// YeNo Volume Bot v3.3 — POST /decide endpoint
+// YeNo Volume Bot v3.4 — POST /decide endpoint (v3.3 baseline + PARK-and-carry)
 // Zero-dependency Node.js (node:http only).
 //
 // Competition: builderr.ai YeNo qualification round (paper trading).
@@ -172,6 +172,48 @@ const CROSSING_TAU_5_SEC = 5;
 const CROSSING_TAU_5_BID = 0.95;
 const CROSSING_TAU_2_SEC = 2;
 const CROSSING_TAU_2_BID = 0.90;
+
+// ---------------------------------------------------------------------------
+// PARK-and-carry (new in v3.4; everything outside the PARK paths is v3.3)
+//
+// Terminal state: when ONE more SELL-closed cycle would cross the target
+// (Vrem <= one reference cycle of volume), stop selling volume. Instead,
+// carry strict-gate favorites (ask <= PARK_ASK_CAP) to settlement —
+// settlement pays cash but credits zero volume — to build the ranking
+// metric (cash at crossing), then cross with one normal sold cycle inside
+// the final reserved window (remaining <= PARK_WINDOW_SEC lifts PARK and
+// baseline logic owns everything again).
+//
+// Design constraints (from the pre-implementation verification):
+//  - The PARK-active predicate is derived on EVERY call from account
+//    fields (eligibleVolumeUsd, cashUsd) and the run clock ONLY. It never
+//    reads completedCycles, so it behaves identically under both
+//    evaluator semantics of that field (sells-only / settlements-counted).
+//  - Cash guards gate park ENTRY (flat calls) only: a carry BUY drops
+//    cash by ~$4.9, so a per-call cash predicate would deactivate PARK
+//    the moment a carry is bought. The floor (10.50) is checked before
+//    the buy: one full carry loss (~$4.92) still leaves >= $5.50, enough
+//    for the final crossing ticket. The ceiling (17.50) means "enough
+//    cash — just cross": above it PARK never activates.
+//  - Carry-vs-normal classification lives ONLY in process memory
+//    (mem.parkCarry). A restart loses it, and an unmarked position is
+//    handled by the baseline exit logic — the failure direction is
+//    always toward v3.3 baseline behavior, never toward holding a
+//    position the bot cannot classify.
+//  - While parked, pace modes are never consulted for entries or exits,
+//    so pace drift during the volume stall (either completedCycles
+//    semantics) cannot end or corrupt PARK. Baseline pace resumes when
+//    PARK lifts at the final window — exactly as it would have behaved
+//    without PARK.
+//  - Carry sizing deliberately carries NO +1-tick execution headroom
+//    (unlike baseline item E): maxCash is sized at exactly PARK_ASK_CAP,
+//    so an execution requote above the cap buys < shareCount shares and
+//    is rejected by the evaluator instead of filling above the cap.
+// ---------------------------------------------------------------------------
+const PARK_WINDOW_SEC = 120 * 60;   // final reserved window: PARK lifts at <= 2h left
+const PARK_CASH_MIN = 10.50;        // entry floor: survive one full carry loss, keep >= $5.50
+const PARK_CASH_MAX = 17.50;        // entry ceiling: above this, just cross normally
+const PARK_ASK_CAP = 0.97; // carry entries only at ask <= cap
 
 // Stop-loss (F5 hard-stop survival floor)
 const HARD_STOP_ABS_FLOOR = 0.30;  // sell a collapsed position at >= 0.30
@@ -375,6 +417,8 @@ function createMemory() {
     cycleEvents: [], // timestamps of completed cycles (all markets; FIX C: account-sourced)
     lastAccountCycles: null, // FIX C: baseline for account.completedCycles deltas
     expensiveUsed: 0, // F9: expensive-class entries issued this run
+    parkCarry: new Map(), // PARK: marketId -> { outcome, ts, seen } carry markers (memory only; lost on restart -> baseline behavior)
+    parkEngaged: false, // PARK: latch — true once PARK has been entry-eligible this run; scopes the final-window pace neutralization to runs that actually parked
   };
 }
 
@@ -1032,6 +1076,133 @@ function decideEntry(obs, model, pace, st, mem) {
 }
 
 // ---------------------------------------------------------------------------
+// PARK helpers
+// ---------------------------------------------------------------------------
+
+// Park ENTRY predicate — flat calls only. Pure function of account fields
+// and the run clock; deliberately ignores completedCycles (both semantics
+// safe) and memory cycle events.
+function parkEntryEligible(obs, pace) {
+  if (!pace.clockKnown || pace.remaining === null) return false;
+  if (pace.remaining <= PARK_WINDOW_SEC) return false;
+  const vrem = obs.targetVolume - obs.volume;
+  if (vrem <= 0 || vrem > CYCLE_VOLUME_REF) return false;
+  if (obs.cash < PARK_CASH_MIN || obs.cash > PARK_CASH_MAX) return false;
+  return true;
+}
+
+// F5 hard-stop test, replicated for carry positions (the baseline
+// stopLossFires also contains the soft stop, which must NOT fire on a
+// carry: a carry is held to settlement unless the model has collapsed).
+function parkHardStop(pos, model, ev) {
+  const pHold = pos.outcome === 'YES' ? model.pYes : 1 - model.pYes;
+  if (pHold >= 0.85) return null;
+  const floor = Math.max(HARD_STOP_ABS_FLOOR, pHold - HARD_STOP_TOL);
+  const pxTest = ev.full ? ev.vwap : ev.topBid;
+  if (pxTest !== null && pxTest >= floor) {
+    return `park carry hard stop: held-side p ${pHold.toFixed(3)} < 0.85, exit px ${pxTest} >= floor ${floor.toFixed(3)}`;
+  }
+  return null;
+}
+
+// Carry exit: hold to settlement. The ONLY sale is the F5 survival-floor
+// hard stop. Crossing-close priority #1 and the ladder are overridden
+// while parked — selling this position would cross early at a lower cash
+// balance, which is exactly what PARK exists to avoid.
+function decideCarryExit(obs, pos, model) {
+  const book = obs.books[pos.outcome];
+  const ev = exitEval(book, pos.shares);
+  if (ev.topBid === null || ev.vwap === null) {
+    return { body: { action: 'HOLD' }, reason: 'park carry: no bid, riding to settlement' };
+  }
+  const stopReason = parkHardStop(pos, model, ev);
+  if (stopReason) {
+    return { body: { action: 'SELL' }, reason: stopReason };
+  }
+  return {
+    body: { action: 'HOLD' },
+    reason: 'park carry: holding to settlement (crossing close and ladder overridden while parked)',
+  };
+}
+
+// Carry entry: strict gate only (150/tau, tail-doubled — never the SPEND
+// loose gate), ask <= PARK_ASK_CAP, positive settlement EV at the model
+// probability, baseline depth gates. While parked there are NO normal,
+// expensive-class or recovery entries: any sold cycle would cross early.
+// Any gate failure is a HOLD, never a fallback to a normal entry.
+function decideCarryEntry(obs, model, pace, st, mem) {
+  const { tau } = obs;
+  if (tau < ENTRY_TAU_MIN || tau > ENTRY_TAU_MAX) {
+    return { body: { action: 'HOLD' }, reason: `park: tau ${tau} outside entry zones` };
+  }
+  if (st.cycles >= MAX_CYCLES_PER_MARKET) {
+    return { body: { action: 'HOLD' }, reason: 'park: per-market cycle cap reached' };
+  }
+  if (st.lastSellTs !== null && obs.timestamp - st.lastSellTs < REENTRY_COOLDOWN_SEC) {
+    return { body: { action: 'HOLD' }, reason: 'park: re-entry cooldown' };
+  }
+  const favYes = model.projAvg > obs.K;
+  const outcome = favYes ? 'YES' : 'NO';
+  const book = obs.books[outcome];
+  const shareCount = isNum(book.minOrderSize) && book.minOrderSize > MIN_SHARES
+    ? book.minOrderSize
+    : MIN_SHARES;
+  const ask = bestAsk(book);
+  if (ask === null) {
+    return { body: { action: 'HOLD' }, reason: `park: no ask on favored side ${outcome}` };
+  }
+  if (ask > PARK_ASK_CAP) {
+    return { body: { action: 'HOLD' }, reason: `park: ask ${ask} > carry cap ${PARK_ASK_CAP}` };
+  }
+  const zFav = Math.abs(model.z);
+  let G = zGate(tau, 150);
+  if (ask < TAIL_ASK) G *= 2;
+  if (zFav < G) {
+    return { body: { action: 'HOLD' }, reason: `park: z_fav ${zFav.toFixed(2)} < ${G.toFixed(2)} (strict)` };
+  }
+  // Settlement EV gate: P(held side) must exceed the fee-inclusive cost
+  // per share. Settlement is assumed to pay $1/share gross with no
+  // redemption fee (contract: fees attach to fills) — see REPORT.md for
+  // the sensitivity of this assumption.
+  const pFav = favYes ? model.pYes : 1 - model.pYes;
+  const cost = buyCostPerShare(ask);
+  if (pFav <= cost) {
+    return { body: { action: 'HOLD' }, reason: `park: settlement EV ${(pFav - cost).toFixed(4)}/share <= 0 at ask ${ask}` };
+  }
+  const cashCap = Math.min(obs.cash, obs.maxBuy);
+  if (maxAffordableAsk(cashCap, shareCount) < ask) {
+    return { body: { action: 'HOLD' }, reason: `park: cannot afford ${shareCount} shares at ask ${ask}` };
+  }
+  // Baseline depth gates (shared safety properties): ask depth at the
+  // cap covers shareCount, and immediate exit depth exists one tick
+  // below the ask (the hard stop needs a book to exit into).
+  if (askDepthWithin(book, PARK_ASK_CAP) < shareCount) {
+    return { body: { action: 'HOLD' }, reason: 'park: ask depth within cap < shareCount' };
+  }
+  const exitLevel = Math.max(ask - 0.01, 0.90);
+  if (bidDepthAtOrAbove(book, exitLevel) < shareCount) {
+    return { body: { action: 'HOLD' }, reason: 'park: no immediate exit depth for hard stop' };
+  }
+  // Cap-exact sizing (no +1-tick headroom — see constants block).
+  const maxCashUsd = Math.min(
+    ceilCents(shareCount * buyCostPerShare(PARK_ASK_CAP)),
+    obs.cash, obs.maxBuy, DEFAULT_MAX_BUY_USD,
+  );
+  if (maxCashUsd <= 0) {
+    return { body: { action: 'HOLD' }, reason: 'park: non-positive size' };
+  }
+  if (mem.parkCarry.size > 64) {
+    const oldest = mem.parkCarry.keys().next().value;
+    mem.parkCarry.delete(oldest);
+  }
+  mem.parkCarry.set(obs.marketId, { outcome, ts: obs.timestamp, seen: false });
+  return {
+    body: { action: 'BUY', outcome, maxCashUsd },
+    reason: `park carry entry ${outcome}: ask ${ask} <= cap ${PARK_ASK_CAP}, z ${zFav.toFixed(2)} >= ${G.toFixed(2)}, EV ${(pFav - cost).toFixed(4)}/share, Vrem ${(obs.targetVolume - obs.volume).toFixed(2)}`,
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Top-level decision
 // ---------------------------------------------------------------------------
 
@@ -1041,6 +1212,50 @@ function decide(obs, mem) {
   const win = windowAverage(st, obs.timestamp, obs.tau, obs.S, sigmaVol);
   const model = modelProbability(obs, win);
   const pace = paceState(obs, mem);
+
+  // PARK interception. Runs before baseline entry /
+  // exit logic whenever the run clock is known. The carry marker is
+  // consulted first: a marked position in THIS market is a carry while
+  // the final window has not begun; at the final window the marker is
+  // dropped and baseline logic owns the position (crossing attempt).
+  // An unmarked position — including every position after a restart —
+  // falls through to the baseline unchanged.
+  if (pace.clockKnown && pace.remaining !== null) {
+    const marker = mem.parkCarry.get(obs.marketId);
+    if (obs.position && String(obs.position.market_id) === obs.marketId && marker) {
+      marker.seen = true;
+      if (pace.remaining > PARK_WINDOW_SEC) {
+        return decideCarryExit(obs, obs.position, model);
+      }
+      mem.parkCarry.delete(obs.marketId);
+    } else if (!obs.position && marker && marker.seen) {
+      mem.parkCarry.delete(obs.marketId); // carry resolved (settled or sold)
+    } else if (!obs.position && marker && !marker.seen && obs.timestamp - marker.ts > 300) {
+      mem.parkCarry.delete(obs.marketId); // carry BUY never filled (market has closed)
+    }
+    if (!obs.position && parkEntryEligible(obs, pace)) {
+      mem.parkEngaged = true;
+      return decideCarryEntry(obs, model, pace, st, mem);
+    }
+    // Final-window pace neutralization (audit finding A26): if this run
+    // actually parked and is now flat in the trigger zone inside the
+    // final window, a BANK reading at this point may be phantom surplus
+    // (settlements-counted completedCycles inflating the pace rate with
+    // carry completions) — and BANK would ban the expensive class and
+    // gate the final crossing entry at mu = 0, losing a qualification
+    // the baseline would have won under the other semantics. Neutralize
+    // BANK to CRUISE for the entry decision only; CRUISE/SPEND pass
+    // through unchanged, exits keep the real pace (the crossing close
+    // is mode-independent), and a run that never parked never reaches
+    // this branch (parkEngaged latch), staying pure baseline.
+    if (!obs.position && mem.parkEngaged && pace.remaining <= PARK_WINDOW_SEC) {
+      const vrem = obs.targetVolume - obs.volume;
+      if (vrem > 0 && vrem <= CYCLE_VOLUME_REF && pace.mode === 'BANK') {
+        const neutralPace = { ...pace, mode: 'CRUISE', mu: MU_CRUISE };
+        return decideEntry(obs, model, neutralPace, st, mem);
+      }
+    }
+  }
 
   if (obs.position) {
     // A position in a DIFFERENT market: we cannot sell it here, and the

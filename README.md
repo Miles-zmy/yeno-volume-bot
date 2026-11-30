@@ -1,4 +1,4 @@
-# YeNo Volume Bot v3.3 — POST /decide
+# YeNo Volume Bot v3.4 — POST /decide
 
 Zero-dependency Node.js endpoint for the builderr.ai **YeNo Volume Bot
 Challenge** (qualification round). Paper trading only — no real funds.
@@ -41,6 +41,20 @@ after the sim showed it never firing — **no defect found** (see
 Recovery mode). A parameter sweep (z-gate numerator, μ cap,
 expensive-class reserve) found no set beating the current one on
 qualification, so **all strategy parameters are unchanged**.
+
+v3.4 adds exactly one mechanism on top of v3.3, **PARK-and-carry**
+(documented in its own section below): when the bot is one sold cycle
+short of the $1,000 target with more than two hours left, it stops
+selling volume and instead carries strict-gate favorites to settlement
+— settlement pays cash but credits zero volume — to build the ranking
+metric (cash at the crossing), then crosses with one normal sold cycle
+inside the final two hours. Everything outside the PARK code paths is
+v3.3, byte for byte; all v3.3 parameters are unchanged. PARK was
+adversarially audited (one interaction found and fixed — the A26
+final-window pace neutralization below), self-tested (39 baseline + 15
+PARK checks) and simulation-tested against the v3.3 baseline on paired
+seeds: zero qualification loss in every world tested, under both
+evaluator semantics for `account.completedCycles`.
 
 ## The real schema (the only one that matters)
 
@@ -497,11 +511,65 @@ average (the house bot uses the instantaneous gap), larger cycles
 entries, and a μ controller that stops buying volume once the crossing is
 projected safe — because the prize is cash at the crossing, not volume.
 
+## PARK-and-carry (v3.4)
+
+Ranking is read off **cash at the crossing**, and selling a favorite at
+a 0.99 bid instead of letting it settle at $1.00 gives up ≈ $0.096 per
+cycle. PARK is a terminal state that converts that give-up into cash
+once volume is effectively done — without risking the qualification
+itself:
+
+- **Trigger (entry, flat calls only).** The predicate is recomputed on
+  every call from account fields and the run clock only: remaining
+  eligible volume `Vrem ≤ $9.8` (one reference cycle), **more than
+  120 minutes** left in the run, and cash inside **[$10.50, $17.50]**.
+  The floor is checked before the buy: one full carry loss (≈ $4.92)
+  still leaves ≥ $5.50, enough for the final crossing ticket. The
+  ceiling means "enough cash — just cross": above it PARK never
+  activates. The predicate never reads `completedCycles`, so it behaves
+  identically whether or not the evaluator counts settlements there.
+- **Carry entries.** Strict gate only (z ≥ max(3, 150/τ), tail-doubled
+  — never the SPEND loose gate, never the expensive class, never
+  recovery), ask ≤ **0.97**, positive settlement EV at the model
+  probability, baseline depth gates. Sizing is cap-exact (no +1-tick
+  headroom): a requote above the cap buys fewer than the minimum shares
+  and is rejected rather than filling above the cap. Any gate failure
+  is a HOLD — never a fallback to a normal entry, because any sold
+  cycle would cross early at a lower cash balance.
+- **Carry exits.** Hold to settlement. The crossing close and the exit
+  ladder are overridden for marked carry positions; the **only** sale
+  is the F5 survival-floor hard stop (model collapse). A hard-stop sale
+  closes the cycle and therefore counts toward eligible volume like
+  any sold cycle — in the trigger zone its buy+sell gross (≈ $7–10 at
+  collapsed prices) can itself complete the crossing, flat and with
+  cash reduced but the qualification secured.
+- **Lift.** Inside the final 120 minutes PARK lifts: markers are
+  dropped, and baseline logic owns every position and entry again,
+  including the crossing close and the F7 deadline rules. PARK cannot
+  stall the crossing — with no signal it simply holds, and the final
+  window always returns control to the baseline.
+- **Restart.** Carry classification lives only in process memory
+  (`mem.parkCarry`). A restart loses the markers, and an unmarked
+  position is handled by the baseline exit logic — the failure
+  direction is always toward v3.3 behavior, never toward holding a
+  position the bot cannot classify.
+- **A26 neutralization.** If a run actually parked and is flat in the
+  trigger zone inside the final window, a BANK pace reading at that
+  point may be phantom surplus (settlements counted in
+  `completedCycles` inflating the pace rate with carry completions);
+  raw BANK would ban the expensive class and gate the final crossing
+  entry at μ = 0, losing a qualification the baseline would have won
+  under the other semantics. For the entry decision only, BANK is
+  neutralized to CRUISE in exactly that state. Runs that never parked
+  never reach this branch (the `parkEngaged` latch) and stay pure
+  baseline; exits keep the real pace (the crossing close is
+  mode-independent).
+
 ## Run it
 
 ```bash
 node server.mjs            # listens on PORT (env) or 8080
-node selftest.mjs          # fresh server per case, 39 HTTP checks, real schema
+node selftest.mjs          # fresh server per case, 54 HTTP checks (39 baseline + 15 PARK), real schema
 ```
 
 Example (real schema):
@@ -540,10 +608,19 @@ curl -s -X POST localhost:8080/decide -H 'Content-Type: application/json' -d '{
   parameter-limited; the real book's deviation supply is richer (see
   the house-bot benchmark), so the sim's 0% is not a forecast.
 - **Settlement payout is assumed fee-free.** The contract documents fees
-  on *fills*. Since F8, no strategy element prices a settlement payout
-  (harvest and the settlement-EV margins are gone); the assumption now
-  matters only for positions that ride to settlement by default, where a
-  hypothetical settlement fee would change realized cash, not decisions.
+  on *fills*. For the v3.3 baseline the assumption matters only for
+  positions that ride to settlement by default, where a hypothetical
+  settlement fee would change realized cash, not decisions. In v3.4 the
+  PARK carry entries *do* price the settlement payout (the per-share EV
+  gate), so a settlement fee would shrink the carry edge (≈ $0.05 per
+  carry at a 1% fee) but cannot flip a carry decision into a loss-maker
+  by itself: entry also requires the strict z gate at ask ≤ 0.97, where
+  the fee-model edge is $0.09–0.19 per cycle.
+- **PARK activation is conditional.** PARK only fires on runs that are
+  far ahead of pace (one cycle short of the target with > 2 h left);
+  on slower runs v3.4 is observationally identical to v3.3. The local
+  simulations cannot measure how often that state occurs on the real
+  forward book.
 - **A-integration depends on the host keeping one process.** If Builderr
   restarts, scales, or per-request-sandboxes the endpoint, memory resets
   silently and the bot degrades to the stateless estimator with the full
